@@ -612,6 +612,16 @@ class tpy5_inputs_class:
         self.pulse_min_duration_hours = 1.0
         self.pulse_max_duration_hours = 12.0
         self.pulse_bin_duration_days = None
+        
+        # TLS search parameters
+        self.search_verbose = False        # from the transitleastsquares module plus pars check
+        self.pars = {}              # if any additional parameters are needed for tls
+        self.u = [0.4804, 0.1867]   # the default limb-darkening from transitleastsquares
+        self.arstarmin = 1.1        # truncate periods violating this bound
+        self.upbuff = 0.2           # maximum mass/radius is 20% of the input
+        self.lowbuff = 0.8          # minimum mass/radius is 80% of the input
+        self.stthres = 0.1          # if values are lower than this, then:
+        self.stbuff = 0.4           # resets the lower/upper buffer to 20%
 
 class exocat_class:
     def __init__(self):

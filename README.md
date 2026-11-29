@@ -111,13 +111,11 @@ Older notebooks, written for earlier versions of the API, are kept unmaintained 
 | Function | What it finds | Returns |
 |---|---|---|
 | `bls_cpu.bls(inputs, time, flux)` | Periodic transits | `gbls_ans_class` |
-| `bls_cpu.compute_pulse_search(time, flux, ...)` | The strongest single dip of 1-12 h (configurable) | `dict` (or `None`) |
+| `bls_cpu.compute_pulse_search(inputs, time, flux, ...)` | The strongest single dip of 1-12 h (configurable) | `gbls_ans_class` (or `None`) |
 | `bls_cpu.bls_pulse(inputs, time, flux)` | Runs both and keeps the one with the higher SNR | `gbls_ans_class` |
+| `bls_cpu.tls(inputs, time, flux, dy)` | Periodic search with `transitleastsquares` | `gbls_ans_class` |
 
-When `bls_pulse` keeps the single event, it sets `ans.single = True`, and `bper` is a period estimated
-from the duration and the stellar density (always longer than the light curve). `bls` sets
-`single = True` when its best period is longer than the light curve (possible only if `freq1` is
-below 1/span).
+When `bls_pulse` keeps the single event from the pulse search, it sets `ans.single = True`, and `bper` is a period estimated from the duration and the stellar density (always longer than the light curve). `bls` sets `ans.single = True` when its best period is longer than the light curve (possible only if `freq1` is below 1/span).
 
 ### Settings that matter
 
