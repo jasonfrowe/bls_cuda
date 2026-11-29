@@ -12,6 +12,17 @@ DSCALE_DEFAULT = 1.0
 DSCALE_DEFAULT_ERROR = 0.01
 
 
+class MCMCRunawayError(RuntimeError):
+    """The T0/period chain ran away (or never moved) before the deMCMC stage; no usable chain."""
+
+
+def _n_below(vals, crit):
+    """Number of values below crit.  NaN and inf count as failures; replaces int(np.sum(v[v<c]/v[v<c])),
+    which raised 'cannot convert float NaN to integer' whenever a value was exactly 0."""
+    vals = np.asarray(vals, dtype=float)
+    return int(np.sum(np.isfinite(vals) & (vals < crit)))
+
+
 class priors_class:
     """
     Optional Gaussian (split-normal) soft priors for any transit model parameter.
@@ -280,14 +291,14 @@ def cutOutOfTransit(sol, phot, tdurcut=2):
 # def logprob(sol, time, flux, ferror, itime, nintg, ntt, tobs, omc):
 #     return loglikehood(transitm._transitModel, sol, time, flux, ferror, itime, nintg, ntt, tobs, omc) + logprior(sol, time)
 def logprob(sol, time, flux, ferror, itime, nintg, ntt, tobs, omc, lbounds, ubounds, dscale=DSCALE_DEFAULT, priors=None):
-    # The loglikehood call stays exactly the same for now
-    # print("sol_a:", sol)
+    # Prior first: a rejected trial does not need the model
+    lp = logprior(sol, lbounds, ubounds, priors=priors)
+    if not np.isfinite(lp):
+        return -np.inf
+
     ll = loglikehood(transitm.transitModel, sol, time, flux, ferror, itime, nintg, ntt, tobs, omc, dscale=dscale)
     if np.isnan(ll):
         ll = -1.0e30
-    
-    # The logprior call now passes the pre-built bounds instead of the 'time' array
-    lp = logprior(sol, lbounds, ubounds, priors=priors)
     # if np.isinf(lp):
     #     lp = 0
 
@@ -326,15 +337,25 @@ def logprior(sol, lbounds, ubounds, priors=None):
 
     npl = (len(sol) - transitm.nb_st_param) // transitm.nb_pl_param
 
-    # Expand bounds for multiple planets
-    for i in range(npl - 1):
-        lbounds = np.append(lbounds, lbounds[transitm.nb_st_param : (transitm.nb_pl_param + transitm.nb_st_param)])
-        ubounds = np.append(ubounds, ubounds[transitm.nb_st_param : (transitm.nb_pl_param + transitm.nb_st_param)])
-
+    # lbounds and ubounds already cover every planet (setup_priors)
     for i in range(len(sol)):
         if lbounds[i] <= sol[i] <= ubounds[i]:
             continue
         else:
+            return badprior
+
+    # Limb darkening must give a positive, monotonically decreasing intensity profile
+    # (as in dmcmc.f). Kipping q1, q2 are held in [0, 1] by the bounds above.
+    c1, c2, c3, c4 = sol[1], sol[2], sol[3], sol[4]
+    if c3 == 0 and c4 == 0:  # quadratic u1, u2
+        if c1 < 0 or c1 + c2 > 1 or c1 + 2*c2 < 0:
+            return badprior
+
+    for i in range(npl):
+        # e = ecw^2 + esw^2 must be below 1 (as in dmcmc.f); the model clips e to 0.99
+        ecw = sol[transitm.nb_st_param + 4 + i * transitm.nb_pl_param]
+        esw = sol[transitm.nb_st_param + 5 + i * transitm.nb_pl_param]
+        if ecw*ecw + esw*esw >= 1.0:
             return badprior
 
     # Joint (b, k) prior:
@@ -402,8 +423,7 @@ def demcmcRoutine(x, beta, phot, sol_a, serr, params, lnprob, nintg=41, ntt=-1, 
     
     runtest=np.array(tpy5.checkperT0(chain,burninf,TPnthin,sol_a,serr))
     print('runtest:',runtest)
-    runtest2 = runtest + 1.0e-5 #add small eps to avoid division by zero.
-    if int(np.sum(runtest2[runtest2<1.0]/runtest2[runtest2<1.0]))==4.0:
+    if _n_below(runtest, 1.0) == 4:
         TPflag=1 #flag for looping until convergence is met.
     else:
         TPflag=0 #run-away
@@ -455,7 +475,7 @@ def demcmcRoutine(x, beta, phot, sol_a, serr, params, lnprob, nintg=41, ntt=-1, 
             print('parameter  Rc')
             for i in range(0,len(chain1[1,:])):
                 print('%8s  %.4f' %(str(i),grtest[i]))
-            if int(np.sum(grtest[grtest<buf_converge_crit]/grtest[grtest<buf_converge_crit]))==len(grtest):
+            if _n_below(grtest, buf_converge_crit) == len(grtest):
                 mcmcloop=False
             else:
                 mcmcloop=True
@@ -463,7 +483,7 @@ def demcmcRoutine(x, beta, phot, sol_a, serr, params, lnprob, nintg=41, ntt=-1, 
                 
             runtest=np.array(tpy5.checkperT0(chain1,burninf,TPnthin,sol_a,serr))
             print('runtest:',runtest)
-            if int(np.sum(runtest[runtest<1.0]/runtest[runtest<1.0]))!=4.0:
+            if _n_below(runtest, 1.0) != 4:
                 mcmcloop=False #run-away
                 
             if nloop>=nloopmax: #break if too many loops
@@ -474,10 +494,11 @@ def demcmcRoutine(x, beta, phot, sol_a, serr, params, lnprob, nintg=41, ntt=-1, 
         ## Re-use runtest for buffer creation loop.
         #runtest=np.array(tf.checkperT0(chain1,burninf,TPnthin,sol,serr))
         #print('runtest:',runtest)
-        if int(np.sum(runtest[runtest<1.0]/runtest[runtest<1.0]))==4.0:
+        if _n_below(runtest, 1.0) == 4:
             mcmcloop=True #flag for looping until convergence is met.
         else:
-            mcmcloop=False #run-away
+            # run-away while building the buffer: the only chain is the 5000-step test chain
+            raise MCMCRunawayError(f"T0/period chain ran away while building the buffer (runtest={runtest})")
 
         #mcmcloop=True
         nloop=0
@@ -511,7 +532,7 @@ def demcmcRoutine(x, beta, phot, sol_a, serr, params, lnprob, nintg=41, ntt=-1, 
             for i in range(0,len(chain1[1,:])):
                 print('%8s  %.4f' %(str(i),grtest[i]))
 
-            if int(np.sum(grtest[grtest<converge_crit]/grtest[grtest<converge_crit]))==len(grtest):
+            if _n_below(grtest, converge_crit) == len(grtest):
                 mcmcloop=False
             else:
                 mcmcloop=True
@@ -527,7 +548,7 @@ def demcmcRoutine(x, beta, phot, sol_a, serr, params, lnprob, nintg=41, ntt=-1, 
             #check for run-away Chain.
             runtest=np.array(tpy5.checkperT0(chain1,burninf,nthin,sol_a,serr))
             print('runtest:',runtest)
-            if int(np.sum(runtest[runtest<1.0]/runtest[runtest<1.0]))!=4.0:
+            if _n_below(runtest, 1.0) != 4:
                 mcmcloop=False #run-away
 
             if nloop>=nloopmax: #break if too many loops
@@ -538,3 +559,6 @@ def demcmcRoutine(x, beta, phot, sol_a, serr, params, lnprob, nintg=41, ntt=-1, 
         print("done %s seconds ---" % (time.time() - start_time))
 
         return chain, accept, burnin
+
+    # run-away in the first test chain (previously fell through and returned None)
+    raise MCMCRunawayError(f"T0/period chain ran away in the test chain (runtest={runtest})")

@@ -91,7 +91,8 @@ def createBounds(time, id_to_fit, sol_obj):
     max_t = max(time)
 
     # Rho and Rp/Rs are in log space
-    lower_bound = np.array([np.log(1e-4), 0, -1, 0, 0, 0, -np.inf, -np.inf,      0, -np.inf, 0, -np.inf, -1, -1, -np.inf, -np.inf, -np.inf, -np.inf])
+    # Order: rho, nl1-nl4, dil, vof, zpt | t0, per, bb, rdr, ecw, esw, krv, ted, ell, alb
+    lower_bound = np.array([np.log(1e-4), 0, -1, 0, 0, 0, -np.inf, -np.inf, -np.inf,       0, 0, -np.inf, -1, -1, -np.inf, -np.inf, -np.inf, -np.inf])
     upper_bound = np.array([np.log(1e3),  2,  1, 1, 1, 1,  np.inf,  np.inf, np.inf,  np.inf, 2,       1,  1,  1,  np.inf,  np.inf,  np.inf,  np.inf])
 
     # Expand bounds for multiple planets
@@ -101,13 +102,16 @@ def createBounds(time, id_to_fit, sol_obj):
 
     return (lower_bound[id_to_fit], upper_bound[id_to_fit])
 
-def fitTransitModel(sol_obj, params_to_fit, phot, nintg=41, ntt=-1, tobs=-1, omc=-1):
+def fitTransitModel(sol_obj, params_to_fit, phot, nintg=41, ntt=-1, tobs=-1, omc=-1, **ls_kwargs):
     """
     Function to call for fitting
 
     sol_obj: Transit model object with initial parameters
     params_to_fit: List containing strings of the names of the parameters to fit according to the tm class
     phot: Phot object from reading data file
+    ls_kwargs: passed to scipy.optimize.least_squares, e.g. ftol=1e-12, xtol=1e-12, gtol=1e-12 for a
+           tighter convergence than its defaults (useful at very high SNR, where the default stopping
+           point can differ between runs by more than the formal errors)
 
     return: New transit model object containing the parameters and errors after fitting
     """
@@ -167,13 +171,7 @@ def fitTransitModel(sol_obj, params_to_fit, phot, nintg=41, ntt=-1, tobs=-1, omc
 
 
     res = least_squares(wrapperTransit, _coerce_array(sol[id_to_fit], np.float64), bounds=bounds, \
-                        args=(time, flux, ferror, itime, sol_obj.npl, nintg, ntt, tobs, omc))
-
-    # res = least_squares(wrapperTransit, sol[id_to_fit], bounds=bounds, \
-    #                     args=(time, flux, ferror, itime, sol_obj.npl, nintg, ntt, tobs, omc),
-    #                    ftol=1e-12, # Change in cost
-    #                    xtol=1e-12, # Change in parameters
-    #                    gtol=1e-12)
+                        args=(time, flux, ferror, itime, sol_obj.npl, nintg, ntt, tobs, omc), **ls_kwargs)
 
     # res = least_squares(wrapperTransit, sol[id_to_fit], \
     #                     args=(time, flux, ferror, itime, sol_obj.npl, nintg, ntt, tobs, omc),

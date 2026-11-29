@@ -3,7 +3,6 @@ import sys
 from pathlib import Path
 funcdir = str((Path(__file__).resolve()).parent)
 homedir = str(Path(funcdir).parent.absolute())
-# funcdir -> folder (parent removes the file); homedir -> bls_cuda
 
 import pprint
 import numpy as np
@@ -15,7 +14,7 @@ import matplotlib.gridspec as gridspec
 
 from tqdm import tqdm
 
-from numba import jit #We will attempt to precompile some routines
+from numba import jit # We will attempt to precompile some routines
 from numba import njit, prange
 
 from math import floor
@@ -26,10 +25,12 @@ from scipy import stats
 
 import concurrent.futures
 from transitleastsquares import transitleastsquares
-# Importing the modules, must be from bls_cuda for pytfit5 to be a module.
+
+# Import tpy5_inputs_class from transitPy5
 sys.path.insert(0, f'{homedir}')
 from pytfit5.transitPy5 import tpy5_inputs_class
-import pytfit5.period_validation as pval
+from pytfit5 import period_validation as pval
+from pytfit5 import bls_c
 
 # Backward compatibility alias (deprecated)
 gbls_inputs_class = tpy5_inputs_class
@@ -55,10 +56,47 @@ class gbls_ans_class:
         self.periods  = None  # Full period array (if return_spectrum=True)
         self.power    = None  # Full power array (if return_spectrum=True)
         self.freqs    = None  # Full frequency array (if return_spectrum=True)
-        self.SR       = None # The signal residuals which apply for TLS
+        self.SR       = None  # The signal residuals which applies for TLS
+        self.engine   = None  # Kernel used: "numba" or "c:<variant>"
+        self.single   = False # True if the result is a single event (bls_pulse: the pulse
+                              # search won; bls: best period longer than the time span)
 
-## COMMON FUNCTIONS USED ACROSS BOTH SEARCHES
-# Generic routine to read in files
+
+def _available_cpus():
+    """CPUs this process may use (respects Slurm/taskset), not the whole node."""
+    return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+
+
+def _select_engine(tpy5_inputs):
+    """Pick the BLS kernel from tpy5_inputs.bls_engine / bls_isa.
+
+    bls_engine: "auto" (C kernel if built, else Numba), "c" (error if unavailable), "numba",
+                "cuda" (GPU kernel of bls_gpu; error if no GPU). "auto" never picks the GPU:
+                production runs one search per core, and those must not share one GPU unasked.
+    bls_isa:    "auto" or a bls_c variant name (avx512, avx2, avx512_nodiv, avx2_div, ...).
+    Returns (engine, isa) with engine in {"c", "numba", "cuda"}.
+    """
+    engine = str(getattr(tpy5_inputs, "bls_engine", "auto")).lower()
+    isa = getattr(tpy5_inputs, "bls_isa", "auto")
+    if engine == "numba":
+        return "numba", isa
+    if engine in ("cuda", "gpu"):
+        from pytfit5 import bls_gpu
+        if not bls_gpu.available():
+            raise RuntimeError(f"bls_engine='cuda' but the GPU kernel is unavailable: {bls_gpu.load_error()}")
+        return "cuda", isa
+    if engine not in ("auto", "c"):
+        raise ValueError(f"bls_engine must be 'auto', 'c', 'numba' or 'cuda', got {engine!r}")
+    if not bls_c.available():
+        if engine == "c":
+            raise RuntimeError(f"bls_engine='c' but the C kernel is unavailable: {bls_c.load_error()}")
+        return "numba", isa
+    if engine == "auto" and getattr(tpy5_inputs, "multipro", 1) != 0 and not bls_c.has_openmp():
+        return "numba", isa  # single-threaded C would lose to the Numba process pool
+    bls_c.resolve_variant(isa)  # validate early (raises on unknown/unsupported isa)
+    return "c", isa
+
+#generic routine to read in files
 def readfile(filename):
 
     itime1 = 1765.5/86400.0 #Kepler integration time
@@ -89,7 +127,7 @@ def readfile(filename):
     ferr = np.array(ferr)
     # itime = np.array(itime)
     
-    return time, flux, ferr, # itime
+    return time, flux, ferr #, itime
 
 def prep_timeflux(tpy5_inputs, time, flux, ferr=None, central=True):
     '''
@@ -97,6 +135,7 @@ def prep_timeflux(tpy5_inputs, time, flux, ferr=None, central=True):
     Ensures time and flux are loaded if not provided. Pre-processing
     which is to find the minimum time and to subtract the median of flux.
     Note: zerotime is pre-defined and mintime > zerotime bc no negative t values
+    central: defined to account for TLS built-in processing
     '''
 
     if tpy5_inputs.lcdir != "":
@@ -106,17 +145,16 @@ def prep_timeflux(tpy5_inputs, time, flux, ferr=None, central=True):
         
     if (time.shape[0] < 2) or (flux.shape[0] < 2):
         time, flux, ferr = readfile(filename)
-    if not central:
-        return filename, time, flux, ferr
-        
-    # np.min(time) = tpy5_inputs.mintime + tpy5_inputs.zerotime
-    tpy5_inputs.mintime = np.min(time)
-    time = time - tpy5_inputs.mintime 
+    # TLS does not use central and takes ferr.
+    if not central: return filename, time, flux, ferr
+                
+    # mintime = tpy5_inputs.zerotime + offset (not saved)
+    mintime = np.min(time)
+    time = time - mintime
     flux = flux - np.median(flux)
 
-    return filename, time, flux, ferr
+    return filename, mintime, time, flux
 
-## FOR THE PERIODIC SEARCH ONLY
 @jit(nopython=True, cache=True)
 def nyquest_cpu(time):
 
@@ -185,7 +223,22 @@ def calc_freqs_cpu(nstep, Mstar, Rstar, freq1, freq2, nyq, ofac, npt, df0, nb, m
 
 @jit(nopython=True, cache=True)
 def bls_stats(epo, period, tdur, npt, time, flux):
-    # Import necessary libraries if not already imported (e.g., NumPy)
+    """
+    Depth and SNR of the box (epo, period, tdur).
+
+    Returns (fmean, std, depth, snr):
+      fmean : median out-of-transit flux
+      std   : robust out-of-transit scatter, 1.4826 * MAD (std if MAD is 0)
+      depth : fmean - mean in-transit flux (the box depth that BLS fits)
+      snr   : depth / std * sqrt(number of in-transit points)
+
+    Median/MAD stop other transits, flares and variability in the
+    out-of-transit data from inflating the noise. The mean in-transit flux
+    stays stable when the box shifts by a few bins, a median does not
+    (short or V-shaped transits). Tested against the injected-planet
+    catalogue (dryrun_01): tighter match to the expected SNR than the
+    previous mean/std, median-depth version.
+    """
 
     f   = np.zeros((npt))
     fin = np.zeros((npt))
@@ -216,35 +269,31 @@ def bls_stats(epo, period, tdur, npt, time, flux):
             phase -= 1.0
         
         if (phase < ph1) or (phase > ph2):
-            k += 1
-            # Update the out-of-transit flux array with this value
             f[k] = flux[i]
+            k += 1
         else:
-            kin += 1
             fin[kin] = flux[i]
+            kin += 1
     
     if k > 3:
-        # Calculate standard deviation of out-of-transit data
-        std = np.std(f[:k])
-        fmean = np.mean(f[:k])
+        fmean = np.median(f[:k])
+        std = 1.4826 * np.median(np.abs(f[:k] - fmean))
+        if std <= 0.0:
+            std = np.std(f[:k])
     else:
         fmean = 0.0
         std = 0.0
     
     if kin > 1:
-        # Sort in-transit flux array and get median
-        sorted_fin = np.sort(fin[:kin])
-        depth = -sorted_fin[kin // 2] + fmean
+        depth = fmean - np.mean(fin[:kin])
     else:
-        depth = fmean
+        depth = 0.0
     
     snr = 0.0
 
     if k > 3 and kin > 1 and std > 0.0:
         snr = depth / std * np.sqrt(kin)
-    
-    # Output statements can be handled as needed
-    
+
     return fmean, std, depth, snr
 
 def makeplot(periods, power, time, flux, mintime, Keptime, epo, bper, bpower, snr, tdur, depth, filename, plots):
@@ -645,6 +694,58 @@ def _rolling_mad(residual, k):
         mad[i] = np.median(np.abs(window - med))
     return mad
 
+@jit(nopython=True, cache=True)
+def _rolling_nanmedian(x, width):
+    """
+    Rolling median of the finite values in a window of constant width
+    (shifted near the edges, i.e. window start = max(0, min(i - width//2, n - width))).
+
+    Gives identical results to taking np.median of the finite values of each
+    window, but keeps the window's values sorted and updates them one value
+    in / one value out per step instead of re-computing each median (~15x faster).
+    The sorted values are shifted in place, with no allocation per step.
+    """
+    n = x.shape[0]
+    out = np.empty(n)
+    if width > n:
+        width = n
+    half = width // 2
+    w = np.empty(width)          # sorted finite values of the current window
+    c = 0                        # number of finite values in the window
+    for j in range(width):       # first window: start = 0
+        v = x[j]
+        if np.isfinite(v):
+            k = np.searchsorted(w[:c], v)
+            for q in range(c, k, -1):   # shift w[k:c] up by one, in place
+                w[q] = w[q - 1]
+            w[k] = v
+            c += 1
+    prev_start = 0
+    for i in range(n):
+        start = max(0, min(i - half, n - width))
+        if start != prev_start:  # window moved by one: drop x[start-1], add x[start+width-1]
+            v = x[start - 1]
+            if np.isfinite(v):
+                k = np.searchsorted(w[:c], v)
+                for q in range(k, c - 1):   # shift w[k+1:c] down by one
+                    w[q] = w[q + 1]
+                c -= 1
+            v = x[start + width - 1]
+            if np.isfinite(v):
+                k = np.searchsorted(w[:c], v)
+                for q in range(c, k, -1):
+                    w[q] = w[q - 1]
+                w[k] = v
+                c += 1
+            prev_start = start
+        if c == 0:
+            out[i] = np.nan
+        elif c % 2 == 1:
+            out[i] = w[c // 2]
+        else:
+            out[i] = (w[c // 2 - 1] + w[c // 2]) / 2.0
+    return out
+
 def _iterative_baseline(sqrtp, width, sigma_thresh=3.0, max_iter=3):
     """
     Estimate the continuum baseline using iterative sigma-clipping.
@@ -674,18 +775,8 @@ def _iterative_baseline(sqrtp, width, sigma_thresh=3.0, max_iter=3):
         masked_sqrtp[~mask] = np.nan
         
         # Rolling median ignoring masked points
-        baseline = np.zeros(n)
-        half = width // 2
-        for i in range(n):
-            start = max(0, min(i - half, n - width))
-            end = start + width
-            window = masked_sqrtp[start:end]
-            valid = window[np.isfinite(window)]
-            if len(valid) > 0:
-                baseline[i] = np.median(valid)
-            else:
-                baseline[i] = np.nan
-        
+        baseline = _rolling_nanmedian(masked_sqrtp, int(width))
+
         # Fill any NaN baselines with global median of valid points
         valid_baseline = baseline[np.isfinite(baseline)]
         if len(valid_baseline) > 0:
@@ -986,6 +1077,8 @@ def calc_eph(p, jn1, jn2, npt, time, flux, freqs, ofac, nstep, nb, mintime, Kept
     bpower = power[psort[-1]]     #Power of best event
     bper   = periods[psort[-1]]   #Period of best event
     
+    if np.ndim(nb) > 0:           # per-frequency number of bins: use the best frequency's
+        nb = nb[psort[-1]]
     in1   = jn1[psort[-1]]        #start of ingress (based on BLS, so there is will be some error)
     in2   = jn2[psort[-1]]        #end of egress 
 
@@ -1055,22 +1148,28 @@ def calc_eph(p, jn1, jn2, npt, time, flux, freqs, ofac, nstep, nb, mintime, Kept
 
     return periods, power, bper, rawper, epo, bpower, snr, tdur, depth
 
-def periodic_search(tpy5_inputs, time, flux):
-    '''
-    Returns the gbls_ans object with the full spectrum.
-    '''
+def bls(tpy5_inputs, time = np.array([0]), flux = np.array([0]), ferr=None):
+
     Keptime  = tpy5_inputs.zerotime
-    mintime  = tpy5_inputs.mintime
     freq1    = tpy5_inputs.freq1
     freq2    = tpy5_inputs.freq2
     ofac     = tpy5_inputs.ofac
     Mstar    = tpy5_inputs.mstar
     Rstar    = tpy5_inputs.rstar
     minbin   = tpy5_inputs.minbin
-
+    nper     = tpy5_inputs.nper
     multipro = tpy5_inputs.multipro
+    nbins    = getattr(tpy5_inputs, "nbins", 2000)
+    max_bin_minutes = getattr(tpy5_inputs, "max_bin_minutes", 0.0)
+    # dips_only: only boxes with flux below the median (transits) count. False = classic
+    # s^2 BLS, which ranks brightenings equally (about half of noise-only top peaks).
+    dips_only = bool(getattr(tpy5_inputs, "dips_only", False))
+    smax = 0.0 if dips_only else np.inf
+    
+    filename, mintime, time, flux = prep_timeflux(tpy5_inputs, time, flux)
+    
     npt   = time.shape[0]                     #number of data points
-    nb    = np.min((2000, time.shape[0]-1.0)) #npt - 1, sets how the data in binned in phase.
+    nb    = np.min((nbins, time.shape[0]-1.0)) #npt - 1, sets how the data in binned in phase.
     nyq   = nyquest_cpu(time)            #nyquest [c/d] -- CPU seems to be faster x2 for 1080ti vs 10700
     mint  = np.min(time)                      #minimum time [d]
     maxt  = np.max(time)                      #max time [d]
@@ -1090,11 +1189,14 @@ def periodic_search(tpy5_inputs, time, flux):
             f"  freq2 = {freq2:.6f} c/d (period = {1/freq2:.2f} days)"
         )
 
-    # Compute some quantities 
+    #Compute some quantities 
     steps = int(ofac * (freq2 - freq1) * npt/nyq) #naive number of frequencies to scan
     df0   = (freq2 - freq1) / steps
+    
     #Calculate the number of steps needed to scan the frequency range 
     nstep = calc_nsteps_cpu(Mstar, Rstar, freq1, freq2, nyq, ofac, npt, df0, nb, minbin)
+    # print("freqs: ", freq1, freq2)
+    # print("nstep: ", nstep)
     
     # Validate minimum nstep to ensure meaningful BLS search
     if nstep < 3:
@@ -1113,10 +1215,40 @@ def periodic_search(tpy5_inputs, time, flux):
 
     #no need to break up runs
     nper = nstep
+    
     #Calculate the frequencies that we will be folding at
     freqs = calc_freqs_cpu(nstep, Mstar, Rstar, freq1, freq2, nyq, ofac, npt, df0, nb, minbin)
 
-    if multipro == 0:
+    # Number of phase bins for each frequency: fixed nb, or (max_bin_minutes > 0)
+    # grown at long periods so a bin is never wider than max_bin_minutes.
+    nbs = np.full(nstep, int(nb), dtype=np.int64)
+    if max_bin_minutes > 0:
+        nbs = np.maximum(nbs, np.ceil((1.0 / freqs) * 1440.0 / max_bin_minutes).astype(np.int64))
+
+    engine, isa = _select_engine(tpy5_inputs)
+
+    if engine in ("c", "cuda"):
+        # Compiled C/OpenMP kernel (AVX-512/AVX2 dispatch; bit-identical to bls_kernel) or
+        # the GPU kernel (same boxes; p to ~1e-7, see bls_gpu).
+        # Rare frequencies with Period > baseline use the Numba single-event kernel.
+        duration = np.max(time) - np.min(time)
+        nthreads = 1 if multipro == 0 else _available_cpus()
+        multi = (1.0 / freqs) <= duration
+        p   = np.zeros_like(freqs)
+        jn1 = np.zeros_like(freqs, dtype=np.int32)
+        jn2 = np.zeros_like(freqs, dtype=np.int32)
+        if engine == "cuda":
+            from pytfit5 import bls_gpu
+            p[multi], jn1[multi], jn2[multi] = bls_gpu.scan(freqs[multi], nbs[multi], time, flux,
+                                                            Rstar, Mstar, dips_only=dips_only)
+        else:
+            p[multi], jn1[multi], jn2[multi] = bls_c.scan(freqs[multi], nbs[multi], time, flux,
+                                                          Rstar, Mstar, isa=isa, nthreads=nthreads,
+                                                          dips_only=dips_only)
+        for i in np.flatnonzero(~multi):
+            p[i], jn1[i], jn2[i] = bls_kernel_single(freqs[i], time, flux, nbs[i], Rstar, Mstar, smax)
+
+    elif multipro == 0:
         #Store our answers -- this is for single threads (make this an option!)
         p = np.zeros_like(freqs)
         jn1   = np.zeros_like(freqs, dtype=np.int32)
@@ -1129,14 +1261,13 @@ def periodic_search(tpy5_inputs, time, flux):
 
         for i in tqdm(range(nstep)):
             if (1.0 / freqs[i]) > duration:
-                 p[i], jn1[i], jn2[i] = bls_kernel_single(freqs[i], time, flux, nb, Rstar, Mstar)
+                 p[i], jn1[i], jn2[i] = bls_kernel_single(freqs[i], time, flux, nbs[i], Rstar, Mstar, smax)
             else:
-                 p[i], jn1[i], jn2[i] = bls_kernel(freqs[i], time, flux, nb, Rstar, Mstar)
+                 p[i], jn1[i], jn2[i] = bls_kernel(freqs[i], time, flux, nbs[i], Rstar, Mstar, smax)
 
     else: 
         # Store our answers
-        # CPUs this process may use (respects Slurm), not the whole node
-        max_processes = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()  
+        max_processes = _available_cpus()  # CPUs this process may use (respects Slurm), not the whole node
         ndiv = nstep // max_processes + 1
         
         p   = np.zeros((max_processes, ndiv))
@@ -1150,7 +1281,7 @@ def periodic_search(tpy5_inputs, time, flux):
     
         with concurrent.futures.ProcessPoolExecutor(max_workers=max_processes) as executor:
             futures = {executor.submit(compute_bls_kernel, iarg[i], freqs, time, flux, \
-                                       nb, Rstar, Mstar, ndiv): i for i in range(iarg.shape[0])}
+                                       nbs, Rstar, Mstar, ndiv, smax): i for i in range(iarg.shape[0])}
             
             for future in concurrent.futures.as_completed(futures):
                 i = futures[future]
@@ -1169,7 +1300,10 @@ def periodic_search(tpy5_inputs, time, flux):
     oneoverf_extrapolate = getattr(tpy5_inputs, "oneoverf_extrapolate", True)
     oneoverf_threshold = getattr(tpy5_inputs, "oneoverf_threshold", None)
     periods, power, bper, rawper, epo, bpower, snr, tdur, depth = \
-        calc_eph(p, jn1, jn2, npt, time, flux, freqs, ofac, nstep, nb, mintime, Keptime, Mstar, Rstar, normalize_mode, oneoverf_correction, oneoverf_extrapolate, oneoverf_threshold)
+        calc_eph(p, jn1, jn2, npt, time, flux, freqs, ofac, nstep, nbs, mintime, Keptime, Mstar, Rstar, normalize_mode, oneoverf_correction, oneoverf_extrapolate, oneoverf_threshold)
+    if tpy5_inputs.plots > 0:
+        makeplot(periods, power, time, flux, mintime, Keptime, epo, bper, bpower, snr, tdur, depth, \
+                filename, tpy5_inputs.plots)
 
     gbls_ans = gbls_ans_class()
     gbls_ans.epo    = epo
@@ -1179,24 +1313,30 @@ def periodic_search(tpy5_inputs, time, flux):
     gbls_ans.snr    = snr
     gbls_ans.tdur   = tdur
     gbls_ans.depth  = depth
-    # Always return the full spectrum for plotting functionality
-    gbls_ans.periods = periods
-    gbls_ans.power = power
-    gbls_ans.freqs = freqs
+    gbls_ans.engine = f"c:{bls_c.resolve_variant(isa)}" if engine == "c" else engine
+    gbls_ans.single = bool(bper > np.max(time))
+
+    # Optionally store full spectrum
+    if tpy5_inputs.return_spectrum:
+        gbls_ans.periods = periods
+        gbls_ans.power = power
+        gbls_ans.freqs = freqs
 
     return gbls_ans
 
-def bls_periodic(tpy5_inputs, time, flux, ferr=None):
+# def compute_bls_kernel(iarg, freqs, time, flux, nb, Rstar, Mstar, ndiv):
+    
+#     p   = np.zeros((ndiv))
+#     jn1 = np.zeros((ndiv), dtype = np.int32)
+#     jn2 = np.zeros((ndiv), dtype = np.int32)
 
-    filename, time, flux, _ = prep_timeflux(tpy5_inputs, time, flux)
-    ans = periodic_search(tpy5_inputs, time, flux)
-    if tpy5_inputs.plots > 0:            
-        makeplot(ans.periods, ans.power, time, flux, tpy5_inputs.mintime, \
-                    tpy5_inputs.zerotime, ans.epo, ans.bper, ans.bpower, ans.snr, \
-                    ans.tdur, ans.depth, filename, tpy5_inputs.plots)
-    return ans
+#     j = 0
+#     for i in iarg:
+#         p[j], jn1[j], jn2[j] = bls_kernel(freqs[i], time, flux, nb, Rstar, Mstar)
+#         j += 1
+    
+#     return p, jn1, jn2
 
-## FOR THE PULSE SEARCH ONLY
 @jit(nopython=True, cache=True)
 def bls_pulse_kernel(flux_binned, counts_binned, widths, sigma):
     """
@@ -1249,39 +1389,32 @@ def bls_pulse_kernel(flux_binned, counts_binned, widths, sigma):
         
     return best_snr, best_starts, best_depths
 
-def pulse_search(tpy5_inputs, time, flux):
+def compute_pulse_search(tpy5_inputs, time, flux):
     '''
-    The routine which searches for the pulse. The larger container 
-    functions handle the normalisation and plotting functionality.
-    Returns the gbls_ans_class, which is the same as the perioidic_search.
+    1. Detrend / Zero-Center
+    For very long datasets, consider a high-pass filter or running median here.
     '''
-    min_duration_hours = tpy5_inputs.pulse_min_duration_hours 
+    min_duration_hours = tpy5_inputs.pulse_min_duration_hours
     max_duration_hours = tpy5_inputs.pulse_max_duration_hours
     bin_duration_days = tpy5_inputs.pulse_bin_duration_days
-    
-    # 1. Detrend / Zero-Center
+    Keptime = tpy5_inputs.zerotime  # Time offset for epoch calculation
+
     # Crucial step: Remove median to prevent wide boxes from grabbing offsets
-    # For very long datasets, consider a high-pass filter or running median here.
-    med_flux = np.median(flux)
-    flux_norm = flux - med_flux
-    
+    filename, mintime, time, flux = prep_timeflux(tpy5_inputs, time, flux)
     # Calculate robust sigma (MAD) for SNR scaling
-    mad = np.median(np.abs(flux_norm))
+    mad = np.median(np.abs(flux))
     sigma = mad * 1.4826
-    
-    t_start = time[0] # should this be the same as np.min(time)?
-    duration = time[-1] - t_start
-    
+
+    duration = time[-1]  # time starts at zero by prep_timeflux
     # 2. Binning
     if bin_duration_days is None:
         bin_duration_days = 10.0 / 1440.0 # ~10 mins
         
     nb = int(duration / bin_duration_days) + 1
-    
-    indices = ((time - t_start) / bin_duration_days).astype(int)
+    indices = (time / bin_duration_days).astype(int)
     mask = (indices >= 0) & (indices < nb)
     indices = indices[mask]
-    flux_subset = flux_norm[mask] # Use zero-centered flux
+    flux_subset = flux[mask] # Use zero-centered flux
     
     c_binned = np.bincount(indices, minlength=nb)
     y_binned = np.bincount(indices, weights=flux_subset, minlength=nb)
@@ -1293,37 +1426,41 @@ def pulse_search(tpy5_inputs, time, flux):
     if max_width > nb: max_width = nb
     
     widths = np.arange(min_width, max_width + 1, dtype=np.int32)
-    
-    if len(widths) == 0:
-        return None
+    if len(widths) == 0: return None
         
     # 4. Run Kernel (Pass sigma)
     snrs, starts, depths = bls_pulse_kernel(y_binned, c_binned, widths, sigma)
     
     # 5. Extract Best Result
+    ans = gbls_ans_class()
     best_idx = np.argmax(snrs)
-    best_snr = snrs[best_idx]
+    ans.snr = snrs[best_idx]
+    ans.bpower = ans.snr
+    ans.depth = -1 * depths[best_idx]
     best_width_bins = widths[best_idx]
     best_start_bin  = starts[best_idx]
-    best_depth = depths[best_idx]
-    best_duration = best_width_bins * bin_duration_days
-    best_t0 = t_start + (best_start_bin + 0.5 * best_width_bins) * bin_duration_days
-    # Write into the form of the gbls answer class
-    ans = gbls_ans_class()
-    ans.epo = best_t0 + tpy5_inputs.mintime - tpy5_inputs.zerotime 
+    ans.tdur = best_width_bins * bin_duration_days
+    best_t0 = (best_start_bin + 0.5 * best_width_bins) * bin_duration_days
+    # because t_start is set to zero! add back mintime and subtract Keptime (zerotime)
+    ans.epo = best_t0 + mintime - Keptime
+        
+    # Estimate period for single transit
     rho_star = pval.get_stellar_density(tpy5_inputs.mstar, tpy5_inputs.rstar)
-    P_est, _, _, _ = pval.estimate_single_transit_period(time=time,
-                        tdur=best_duration, rho_star=rho_star, margin_factor=1.5)
-    ans.bper = P_est    
-    ans.snr = best_snr
-    ans.tdur = best_duration
-    ans.depth = -best_depth
-    ans.bpower = best_snr # Use SNR as power proxy
+    P_est, _, _, _ = pval.estimate_single_transit_period(time=time, \
+                     tdur=ans.tdur, rho_star=rho_star, margin_factor=1.5)
+    ans.bper = P_est
+    ans.single = True
+    ans.power = snrs # SNR as proxy for power
+    # 'spectrum_duration': widths * bin_duration_days * 24.0
     
+    if tpy5_inputs.plots > 0: # Plotting
+        makeplot_pulse(time, flux, ans, mintime, \
+                Keptime, filename, tpy5_inputs.plots)
     return ans
 
+
 @jit(nopython=True, cache=True)
-def bls_kernel_single(freq, time, flux, nb, Rstar, Mstar):
+def bls_kernel_single(freq, time, flux, nb, Rstar, Mstar, smax=np.inf):
     """
     BLS kernel optimized for single event searches (Period > Duration).
     """
@@ -1413,14 +1550,14 @@ def bls_kernel_single(freq, time, flux, nb, Rstar, Mstar):
                 dfac = kk * (npt - kk)
                 if dfac > 0:
                     pow1 = s*s / dfac
-                    if pow1 > p:
+                    if s < smax and pow1 > p:
                         p = pow1
                         jn1 = i
                         jn2 = j
                         
     return p, jn1, jn2
 
-def compute_bls_kernel(iarg, freqs, time, flux, nb, Rstar, Mstar, ndiv):
+def compute_bls_kernel(iarg, freqs, time, flux, nbs, Rstar, Mstar, ndiv, smax=np.inf):
     
     p = np.zeros((ndiv))
     jn1 = np.zeros((ndiv), dtype = np.int32)
@@ -1433,15 +1570,120 @@ def compute_bls_kernel(iarg, freqs, time, flux, nb, Rstar, Mstar, ndiv):
     for i in iarg:
         # Check if Period > Duration
         if (1.0 / freqs[i]) > duration:
-            p[j], jn1[j], jn2[j] = bls_kernel_single(freqs[i], time, flux, nb, Rstar, Mstar)
+            p[j], jn1[j], jn2[j] = bls_kernel_single(freqs[i], time, flux, nbs[i], Rstar, Mstar, smax)
         else:
-            p[j], jn1[j], jn2[j] = bls_kernel(freqs[i], time, flux, nb, Rstar, Mstar)
+            p[j], jn1[j], jn2[j] = bls_kernel(freqs[i], time, flux, nbs[i], Rstar, Mstar, smax)
         j += 1
         
     return p, jn1, jn2
 
+@jit(nopython=True, cache=True, error_model='numpy')
+def bls_kernel(freq, time, flux, nb, Rstar, Mstar, smax=np.inf):
+    """
+    BLS kernel for one trial frequency (Period < Duration).
+
+    Gives bit-identical results (p, jn1, jn2) to bls_kernel_reference, about 2x faster.
+    The search over (start bin i, width) uses the loop order width-outer /
+    start-inner: each start bin's running sum is still built in the same order,
+    but the inner loop over start bins has no dependency chain, so it compiles to
+    SIMD. Point counts are held as float64 (exact for integers < 2**53) so no
+    int->float conversion is needed in the inner loop.
+    """
+
+    npt = time.shape[0]
+
+    nb2  = int(2 * nb)
+    nbm1 = int(nb - 1)
+    nb   = int(nb)
+
+    ibi = np.zeros((nb2), dtype=np.float64)   # number of points per phase bin
+    y   = np.zeros((nb2), dtype=np.float64)   # sum of flux per phase bin
+
+    # Bin index of each point. Separate loop with int32 truncation so it
+    # vectorizes (same values as int() for time*freq < 2**31).
+    jbin  = np.empty(npt, dtype=np.int32)
+    fnbm1 = float(nbm1)
+    for i in range(npt):
+        tf = time[i]*freq
+        phase = tf - np.int32(tf)
+        jbin[i] = np.int32(phase * fnbm1)
+
+    # Add points to bins in time order (same summation order as before)
+    for i in range(npt):
+        j = jbin[i]
+        ibi[j] += 1.0
+        y[j]   += flux[i]
+
+    #duplicate array
+    for i in range(nb):
+        ibi[i+nb] = ibi[i]
+        y[i+nb]   = y[i]
+
+    fsec = freq / day2sec
+    q = pifac * Rstar*Rsun / (G*Mstar*Msun)**(1.0/3.0) * fsec**(2.0/3.0)
+
+    qmi = q / 2.0
+    if qmi < onehour*freq/2:
+        qmi = onehour*freq/2
+
+    qma = q * 2.0
+    if qma > 0.25:
+        qma = 0.25
+
+    if qmi > qma:
+        qma = qmi * 2.0
+        if qma > 0.4:
+            qma = 0.4
+
+    kmi = int(qmi * nb)
+    if kmi < 1:
+        kmi = 1
+    kma = int(qma * nb) + 1
+    kkmi = int(npt * qmi)
+    if kkmi < 5: #minbin
+        kkmi = 5
+
+    fnpt  = float(npt)
+    fkkmi = float(kkmi)
+
+    S = np.zeros(nb)                   # running flux sum for each start bin i
+    K = np.zeros(nb)                   # running point count for each start bin i
+    B = np.zeros(nb)                   # best power found for each start bin i
+    E = np.zeros(nb, dtype=np.int64)   # end bin of that best power
+
+    # width k = m + 1 bins, end bin j = i + m
+    for m in range(kma + 1):
+        if m + 1 <= kmi:               # too narrow to count: just accumulate
+            for i in range(nb):
+                S[i] += y[i + m]
+                K[i] += ibi[i + m]
+        else:
+            for i in range(nb):
+                s  = S[i] + y[i + m]
+                kk = K[i] + ibi[i + m]
+                S[i] = s
+                K[i] = kk
+                dfac = kk * (fnpt - kk)
+                pow1 = s * s / dfac
+                better = (kk > fkkmi) & (dfac > 0.0) & (s < smax) & (pow1 > B[i])
+                B[i] = pow1 if better else B[i]
+                E[i] = i + m if better else E[i]
+
+    # combine start bins in order; strict > keeps the first best (same as reference)
+    p = 0.0
+    jn1 = 0
+    jn2 = 0
+    for i in range(nb):
+        if B[i] > p:
+            p = B[i]
+            jn1 = i
+            jn2 = E[i]
+
+    return p, jn1, jn2
+
 @jit(nopython=True, cache=True)
-def bls_kernel(freq, time, flux, nb, Rstar, Mstar):
+def bls_kernel_reference(freq, time, flux, nb, Rstar, Mstar, smax=np.inf):
+    """Original BLS kernel, kept to validate bls_kernel against."""
 
     npt = time.shape[0]
 
@@ -1511,7 +1753,7 @@ def bls_kernel(freq, time, flux, nb, Rstar, Mstar):
                 if dfac > 0 :
                     pow1 = s*s / dfac
 
-                    if pow1 > p:
+                    if s < smax and pow1 > p:
                         p = pow1
                         jn1 = i
                         jn2 = j        
@@ -1623,61 +1865,79 @@ def makeplot_pulse(time, flux, ans, mintime, Keptime, filename, plots):
     else:
         plt.show()
 
-def bls_pulse(tpy5_inputs, time, flux, ferr=None):
-    '''
-    Prepare the time and flux for the pulse search before running it.
-    Considers the plotting mechanism. 
-    '''
-    filename, time, flux, _ = prep_timeflux(tpy5_inputs, time, flux)
-    ans =  pulse_search(tpy5_inputs, time, flux)
-    if tpy5_inputs.plots > 0:            
-        makeplot_pulse(time, flux, ans, tpy5_inputs.mintime, tpy5_inputs.zerotime, \
-                       filename, tpy5_inputs.plots)
-    return ans
-    
-def bls(tpy5_inputs, time=np.array([0]), flux=np.array([0]), ferr=None):
-    """
-    Combined Periodic and Single Pulse Search. Runs both standard BLS (periodic)
-    and Pulse Search (single event). Returns the result with the highest SNR.
-    """
 
-    # Prepare the time and flux for the search.
-    filename, time, flux, _ = prep_timeflux(tpy5_inputs, time, flux)
-    # 1. Run Periodic BLS
-    per_ans = periodic_search(tpy5_inputs, time, flux)
-    # 2. Run the pulse search
-    pulse_ans =  pulse_search(tpy5_inputs, time, flux)
+def bls_pulse(tpy5_inputs, time=np.array([0]), flux=np.array([0]), ferr=None):
+    """
+    Combined Periodic and Single Pulse Search.
     
-    # 3. Compare to see which has a stronger signal and determine a winner.
-    pulse_snr = pulse_ans.snr if pulse_ans is not None else 0.0
-    if pulse_snr > per_ans.snr:
-        ans = pulse_ans
-        is_periodic = False
-    else:
-        ans = per_ans
-        is_periodic = True
+    Runs both standard BLS (periodic) and Pulse Search (single event).
+    Returns the result with the highest SNR.
+    
+    If Pulse Search wins:
+        - Returns a gbls_ans_class object with:
+            - single = True
+            - bper = period estimated from the duration and stellar density
+              (always longer than the time span)
+            - epo = pulse t0
+            - tdur = pulse duration
+            - depth = pulse depth
+            - snr = pulse snr
+    
+    If BLS wins:
+        - Returns the standard gbls_ans_class object from bls()
+        
+    Generates a consolidated plot if inputs.plots > 0.
 
-    # 4. Plotting
-    if tpy5_inputs.plots > 0:        
-        if is_periodic: # hasn't previously run by tinkering with inputs.
-            # Use standard makeplot
+
+                # Use standard makeplot
             # We need to ensure we have the spectrum data
-            if per_ans.periods is not None:
-                makeplot(per_ans.periods, per_ans.power, time, flux, tpy5_inputs.mintime, \
-                    tpy5_inputs.zerotime, per_ans.epo, per_ans.bper, per_ans.bpower, per_ans.snr, \
-                    per_ans.tdur, per_ans.depth, filename, tpy5_inputs.plots)
-        else:
-            # Use new pulse plot
-            makeplot_pulse(time, flux, pulse_ans, tpy5_inputs.mintime, tpy5_inputs.zerotime,\
-                           filename, tpy5_inputs.plots)
+    """
+    
+    # Temporarily disable plotting in bls() to handle it here
+    # Force return_spectrum=True so we have data for plotting if needed
+    original_plots = tpy5_inputs.plots
+    original_return_spectrum = getattr(tpy5_inputs, 'return_spectrum', False)
+    tpy5_inputs.plots = 0 
+    tpy5_inputs.return_spectrum = True
+    
+    # 1. Run Periodic BLS
+    bls_ans = bls(tpy5_inputs, time, flux)
+    # 2. Run Pulse Search    
+    pulse_ans = compute_pulse_search(tpy5_inputs, time, flux)
+    # 3. Compare Results and determine a winner
+    pulse_snr = pulse_ans.snr if pulse_ans is not None else 0.0
+    
+    if bls_ans.snr >= pulse_snr:
+        final_ans = bls_ans
+        is_periodic = True
+    else:
+        final_ans = pulse_ans
+        is_periodic = False
+    
+    # 4. Plotting
+    tpy5_inputs.plots = original_plots
+    tpy5_inputs.return_spectrum = original_return_spectrum 
+    
+    if original_plots > 0:
+        Keptime = tpy5_inputs.zerotime  # Time offset for epoch calculation
+        filename, mintime, time, flux = prep_timeflux(tpy5_inputs, time, flux)
+        if is_periodic:
+            if bls_ans.periods is not None:
+                makeplot(final_ans.periods, final_ans.power, time, \
+                    flux, mintime, Keptime, final_ans.epo, \
+                    final_ans.bper, final_ans.bpower, final_ans.snr, \
+                    final_ans.tdur, final_ans.depth, filename, tpy5_inputs.plots)
+        else: # Use new pulse plot
+            makeplot_pulse(time, flux, final_ans, mintime, \
+                Keptime, filename, tpy5_inputs.plots)
             
     # Cleanup spectrum if not requested
-    if not tpy5_inputs.return_spectrum:
-        ans.periods = None
-        ans.power = None
-        ans.freqs = None
+    if not original_return_spectrum:
+        final_ans.periods = None
+        final_ans.power = None
+        final_ans.freqs = None
         
-    return ans
+    return final_ans
 
 ## ADDING THE TLS FUNCTIONALITIES
 def minstpars(runpar, starr):
@@ -1698,8 +1958,7 @@ def setgridbounds(runpar, t):
     # Setting the minimum period if the frequency is set.
     pars = (runpar.pars).copy()
     if runpar.freq2 <= 0:
-        pars['period_min'] = 0.5
-        # runpar.freq2 = 2.0
+        pars['period_min'] = 0.5 # i.e. runpar.freq2 = 2.0
     else:
         pars['period_min'] = 1/runpar.freq2
         
@@ -1707,14 +1966,13 @@ def setgridbounds(runpar, t):
     T2 = kepfac/(runpar.mstar*Msun) * (runpar.arstarmin*runpar.rstar*Rsun)**3
     pmin = np.sqrt(T2)/day2sec
     if pmin > pars['period_min']:
-        pars['period_min'] = pmin
-        # runpar.freq2 = 1/pmin
+        pars['period_min'] = pmin # i.e. runpar.freq2 = 1/pmin
         
     # Setting the upper bound for the transit search
     if runpar.freq1 <= 0:
         pars['n_transits_min'] = 2
         # runpar.freq1 = 2.0/(np.max(t)-np.min(t))
-    else:
+    else: # the time array is not set to zero. 
         pars['n_transits_min'] = int((np.max(t)-np.min(t))*runpar.freq1)
         if pars['n_transits_min'] < 1:
             pars['n_transits_min'] = 1
@@ -1768,6 +2026,8 @@ def tls(tpy5_inputs, time=np.array([0]), flux=np.array([0]), dy=None):
     tlsans.tdur     = tlsob.duration
     tlsans.depth    = (1-tlsob.depth)
     tlsans.SR       = srflag
+
+
     if tpy5_inputs.return_spectrum:
         tlsans.periods  = tlsob.periods
         tlsans.power    = tlsob.power  
@@ -1780,7 +2040,8 @@ def tls(tpy5_inputs, time=np.array([0]), flux=np.array([0]), dy=None):
         if np.isnan(tlsob.period) or tlsob.transit_count <= 1:
             makeplot_pulse(timezeroed, flux_norm, tlsans, np.min(t), tpy5_inputs.zerotime, filename, tpy5_inputs.plots)
         else:
-            makeplot(tlsob.periods, tlsob.power, timezeroed, f, np.min(t), tpy5_inputs.zerotime, \
+            makeplot(tlsob.periods, tlsob.power, timezeroed, flux_norm, np.min(t), tpy5_inputs.zerotime, \
             tlsob.T0, tlsob.period, tlsob.SDE, tlsob.snr, tlsob.duration, (1-tlsob.depth), filename, tpy5_inputs.plots)
         
     return tlsans
+
