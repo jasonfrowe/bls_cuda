@@ -1,4 +1,5 @@
 import os
+import warnings
 
 import numpy as np
 
@@ -35,6 +36,7 @@ Rsun    = 696265.0e0*1000.0e0 # m  radius of Sun
 Msun    = 1.9891e30           # kg  mass of Sun
 pifac   = 1.083852140278e0    # (2pi)^(2/3)/pi
 day2sec = 86400.0             # seconds in a day
+SCATTER_WIDTH_FACTOR = 5         # local_scatter: scatter window, in baseline (median filter) windows
 onehour = 1.0/24.0            # one hour convected to day.
 
 class gbls_ans_class:
@@ -51,6 +53,8 @@ class gbls_ans_class:
         self.engine   = None  # Kernel used: "numba" or "c:<variant>"
         self.single   = False # True if the result is a single event (bls_pulse: the pulse
                               # search won; bls: best period longer than the time span)
+        self.peaks    = None  # bls with npeaks > 1: dicts (period, epo, tdur, depth, snr, power)
+                              # of the top separate peaks, highest first
 
 
 def _available_cpus():
@@ -776,6 +780,63 @@ def _iterative_baseline(sqrtp, width, sigma_thresh=3.0, max_iter=3):
     
     return baseline, mask
 
+def _block_rolling_median(x, width, block):
+    """Rolling median of the finite values of ``x`` over about ``width`` points, for a quantity
+    that varies slowly: medians of blocks of ``block`` points, a rolling median of those over
+    ``width // block`` blocks, interpolated back to every point. Much faster than a rolling
+    median over ``width`` points, and as good when ``x`` changes little within a block."""
+    n = x.shape[0]
+    block = int(max(1, min(block, n)))
+    nb = -(-n // block)
+    pad = np.full(nb * block, np.nan)
+    pad[:n] = x
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)          # all-NaN blocks
+        bmed = np.nanmedian(pad.reshape(nb, block), axis=1)
+    k = int(max(1, width // block))
+    k = min(k + (k % 2 == 0), nb if nb % 2 == 1 else nb - 1) if nb > 1 else 1
+    smooth = _rolling_nanmedian(bmed, k) if k > 1 else bmed
+    starts = np.arange(nb) * block
+    centres = starts + (np.minimum(block, n - starts) - 1) / 2.0
+    ok = np.isfinite(smooth)
+    if not ok.any():
+        return np.full(n, np.nan)
+    return np.interp(np.arange(n), centres[ok], smooth[ok])
+
+
+def _baseline_and_scatter(sqrtp, width, swidth, sigma_thresh=3.0, max_iter=3):
+    """Local location and scale of the BLS spectrum, both robust to peaks.
+
+    Iterates: baseline = rolling median of the unmasked sqrt(power) over ``width`` points;
+    scatter = 1.4826 x rolling median of |sqrt(power) - baseline| of the unmasked points over
+    ``swidth`` points (``_block_rolling_median``); mask the points more than ``sigma_thresh``
+    local scatters above the baseline (peaks), until the mask stops changing.
+
+    Returns (baseline, scatter, mask): mask is True for points used (not peaks).
+    """
+    n = sqrtp.shape[0]
+    mask = np.isfinite(sqrtp)
+    block = max(1, width // 8)
+    for _ in range(max_iter):
+        m = np.where(mask, sqrtp, np.nan)
+        baseline = _rolling_nanmedian(m, int(width))
+        bad = ~np.isfinite(baseline)
+        if bad.any():
+            baseline[bad] = np.nanmedian(baseline) if (~bad).any() else np.nanmedian(sqrtp)
+        resid = sqrtp - baseline
+        scatter = 1.4826 * _block_rolling_median(np.where(mask, np.abs(resid), np.nan), swidth, block)
+        typical = np.nanmedian(scatter[scatter > 0]) if np.any(scatter > 0) else np.nan
+        if not np.isfinite(typical) or typical <= 0:
+            typical = np.nanstd(resid) if np.nanstd(resid) > 0 else 1.0
+        scatter = np.where(np.isfinite(scatter), scatter, typical)
+        scatter = np.maximum(scatter, 0.1 * typical)
+        new_mask = np.isfinite(sqrtp) & (resid < sigma_thresh * scatter)
+        if np.array_equal(new_mask, mask):
+            break
+        mask = new_mask
+    return baseline, scatter, mask
+
+
 def _extrapolate_baseline(baseline, freqs, time, width, threshold=None):
     """
     Baseline extrapolation for long periods beyond the data baseline.
@@ -955,6 +1016,20 @@ def calc_eph(p, jn1, jn2, npt, time, flux, freqs, ofac, nstep, nb, mintime, Kept
         # Create uniform noise array (no extrapolation needed - already global constant)
         noise_arr = np.full_like(residual_iter, noise_iter)
         power = residual_iter / (noise_arr + eps)
+    elif normalize_mode == "local_scatter":
+        # Local z-score: (sqrt(p) - local baseline) / local scatter. Toward long periods (red
+        # noise, few transits) the spectrum rises AND spreads; a single global scatter (as in
+        # iterative_baseline) leaves noise peaks there, and at short periods, ranked too high.
+        # Both baseline and scatter mask the peaks (_baseline_and_scatter); the scatter window is
+        # SCATTER_WIDTH_FACTOR baseline windows wide so it holds many independent peak widths.
+        swidth = min(SCATTER_WIDTH_FACTOR * width, len(sqrtp))
+        baseline, scatter, _ = _baseline_and_scatter(sqrtp, width, swidth, sigma_thresh=3.0, max_iter=3)
+        if not oneoverf_correction:      # keep the raw level, scale only
+            baseline = np.full_like(baseline, np.median(baseline))
+        if oneoverf_extrapolate:
+            baseline = _extrapolate_baseline(baseline, freqs, time, width, threshold=oneoverf_threshold)
+            scatter = _extrapolate_noise(scatter, freqs, time, width, threshold=oneoverf_threshold)
+        power = (sqrtp - baseline) / (scatter + eps)
     elif normalize_mode == "mad":
         # Compute baseline for MAD normalization using iterative method
         if oneoverf_correction:
@@ -1036,42 +1111,26 @@ def calc_eph(p, jn1, jn2, npt, time, flux, freqs, ofac, nstep, nb, mintime, Kept
     power = np.where(np.isfinite(power), power, -1e30)
 
     psort = np.argsort(power) #Get sorted indicies to find best event
-    bpower = power[psort[-1]]     #Power of best event
-    bper   = periods[psort[-1]]   #Period of best event
-    
-    if np.ndim(nb) > 0:           # per-frequency number of bins: use the best frequency's
-        nb = nb[psort[-1]]
-    in1   = jn1[psort[-1]]        #start of ingress (based on BLS, so there is will be some error)
-    in2   = jn2[psort[-1]]        #end of egress 
+    ibest = psort[-1]
+    bpower = power[ibest]         #Power of best event
+    bper, epo, tdur, depth, snr = peak_ephemeris(ibest, periods, jn1, jn2, nb, npt, time, flux, mintime, Keptime)
 
-    # Calculate duration
-    maxt = np.max(time)
-    mint = np.min(time)
-    duration = maxt - mint
+    return periods, power, bper, epo, bpower, snr, tdur, depth
 
-    # Determine scaling factor: 
-    # If standard BLS: scale = bper
-    # If single event (bper > duration): scale = duration
-    if bper > duration:
-        scale_per = duration
-    else:
-        scale_per = bper
 
-    # apply boundary fixes to in1, in2
+def peak_ephemeris(i, periods, jn1, jn2, nb, npt, time, flux, mintime, Keptime):
+    """Period, epoch, duration, depth and SNR of the box found at frequency index ``i``."""
+    bper = periods[i]
+    if np.ndim(nb) > 0:           # per-frequency number of bins
+        nb = nb[i]
+    in1   = jn1[i]                #start of ingress (based on BLS, so there is will be some error)
+    in2   = jn2[i]                #end of egress
+
+    # If standard BLS: scale = bper; if single event (bper > duration): scale = duration
+    duration = np.max(time) - np.min(time)
+    scale_per = duration if bper > duration else bper
+
     # pad in1,in2 by 1 and make sure we don't step outside [0,nb-1]
-    # if in2 > nb:
-    #     in2 = in2 - nb
-    
-    # pad in1,in2 by 1 and make sure we don't step outside [0,nb-1]
-    # in1 = in1 - 1
-    # if in1<0:
-    #     in1=in1+nb
-    # in2 = in2 + 1
-    # if in2 > nb - 1: 
-    #     in2 = in2 - nb + 1
-    # if in1 == in2: 
-    #     in2 = in1 + 1
-
     if in2 > nb: in2 = in2 - nb
     in1 = in1 - 1
     if in1 < 0: in1 = in1 + nb
@@ -1080,35 +1139,43 @@ def calc_eph(p, jn1, jn2, npt, time, flux, freqs, ofac, nstep, nb, mintime, Kept
     if in1 == in2: in2 = in1 + 1
 
     # Time of first Transit
-    # if in1 < in2:
-    #     epo = mintime + bper * ( (in1 + in2)/2.0 / nb)
-    # else:
-    #     epo = mintime + bper * ( (in1 + in2 - nb + 1) / 2.0 / nb )
-    # epo = epo - Keptime
-
-    # Time of first Transit
     if in1 < in2:
         epo = mintime + scale_per * ( (in1 + in2)/2.0 / nb)
     else:
         epo = mintime + scale_per * ( (in1 + in2 - nb + 1) / 2.0 / nb )
     epo = epo - Keptime
 
-    # Transit duration.  (units = period = days)
-    # if in1 <= in2:
-    #     tdur = bper * (in2 - in1) / nb
-    # else:
-    #     tdur = bper * (in2 + nb - 1 - in1) / nb
-
-    # Transit duration
+    # Transit duration (days)
     if in1 <= in2:
         tdur = scale_per * (in2 - in1) / nb
     else:
         tdur = scale_per * (in2 + nb - 1 - in1) / nb
 
     #Dirty translation of Fortran from transitfind5
-    fmean, std, depth, snr = bls_stats(epo, bper, tdur, npt, time + mintime - Keptime, flux) 
+    fmean, std, depth, snr = bls_stats(epo, bper, tdur, npt, time + mintime - Keptime, flux)
+    return bper, epo, tdur, depth, snr
 
-    return periods, power, bper, epo, bpower, snr, tdur, depth
+
+def top_peaks(power, freqs, npeaks, sep, harmonics=4):
+    """Indices of the ``npeaks`` highest separate peaks of a BLS spectrum, highest first.
+
+    After each pick, the points within ``sep`` grid points of it are excluded, and so are those
+    within ``sep`` grid points of its harmonics and subharmonics (frequency x k and / k, k up to
+    ``harmonics``), so the list holds different signals rather than one signal's aliases.
+    """
+    power = np.asarray(power, dtype=float)
+    free = np.isfinite(power) & (power > -1e29)
+    sep = int(max(1, sep))
+    out = []
+    while len(out) < npeaks and free.any():
+        i = int(np.flatnonzero(free)[np.argmax(power[free])])
+        out.append(i)
+        for k in range(1, harmonics + 1):
+            for f in {freqs[i] * k, freqs[i] / k}:
+                j = int(np.searchsorted(freqs, f))
+                if 0 <= j <= len(freqs):
+                    free[max(0, j - sep):min(len(freqs), j + sep + 1)] = False
+    return out
 
 def bls(tpy5_inputs, time = np.array([0]), flux = np.array([0])):
 
@@ -1286,6 +1353,18 @@ def bls(tpy5_inputs, time = np.array([0]), flux = np.array([0])):
     gbls_ans.depth  = depth
     gbls_ans.engine = f"c:{bls_c.resolve_variant(isa)}" if engine == "c" else engine
     gbls_ans.single = bool(bper > np.max(time) - np.min(time))
+
+    # Optionally the ephemerides of the top separate peaks (highest first; the first is the
+    # best peak above). Separation: one peak width, 1/(T df0) grid points.
+    npeaks = int(getattr(tpy5_inputs, "npeaks", 1))
+    if npeaks > 1:
+        sep = int(np.ceil(1.0 / ((np.max(time) - np.min(time)) * df0)))
+        gbls_ans.peaks = []
+        for i in top_peaks(power, freqs, npeaks, sep):
+            per_i, epo_i, tdur_i, depth_i, snr_i = peak_ephemeris(i, periods, jn1, jn2, nbs, npt, time, flux,
+                                                                  mintime, Keptime)
+            gbls_ans.peaks.append(dict(period=float(per_i), epo=float(epo_i), tdur=float(tdur_i),
+                                       depth=float(depth_i), snr=float(snr_i), power=float(power[i])))
 
     # Optionally store full spectrum
     if tpy5_inputs.return_spectrum:
