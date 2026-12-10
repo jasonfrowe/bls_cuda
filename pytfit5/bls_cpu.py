@@ -1174,8 +1174,8 @@ def top_peaks(power, freqs, npeaks, sep, harmonics=4):
         out.append(i)
         for k in range(1, harmonics + 1):
             for f, w in ((freqs[i] * k, k * sep), (freqs[i] / k, sep)):
-                j = int(np.searchsorted(freqs, f))
-                if j < n or f <= freqs[-1] * (1 + 1e-9):
+                if freqs[0] <= f <= freqs[-1]:
+                    j = int(np.searchsorted(freqs, f))
                     free[max(0, j - w):min(n, j + w + 1)] = False
     return out
 
