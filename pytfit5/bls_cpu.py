@@ -1160,21 +1160,23 @@ def top_peaks(power, freqs, npeaks, sep, harmonics=4):
     """Indices of the ``npeaks`` highest separate peaks of a BLS spectrum, highest first.
 
     After each pick, the points within ``sep`` grid points of it are excluded, and so are those
-    within ``sep`` grid points of its harmonics and subharmonics (frequency x k and / k, k up to
-    ``harmonics``), so the list holds different signals rather than one signal's aliases.
+    near its harmonics and subharmonics (frequency x k and / k, k up to ``harmonics``; within
+    k x ``sep`` points of f x k, as an error in f is k times larger there, and ``sep`` of f / k),
+    so the list holds different signals rather than one signal's aliases.
     """
     power = np.asarray(power, dtype=float)
     free = np.isfinite(power) & (power > -1e29)
     sep = int(max(1, sep))
+    n = len(freqs)
     out = []
     while len(out) < npeaks and free.any():
         i = int(np.flatnonzero(free)[np.argmax(power[free])])
         out.append(i)
         for k in range(1, harmonics + 1):
-            for f in {freqs[i] * k, freqs[i] / k}:
+            for f, w in ((freqs[i] * k, k * sep), (freqs[i] / k, sep)):
                 j = int(np.searchsorted(freqs, f))
-                if 0 <= j <= len(freqs):
-                    free[max(0, j - sep):min(len(freqs), j + sep + 1)] = False
+                if j < n or f <= freqs[-1] * (1 + 1e-9):
+                    free[max(0, j - w):min(n, j + w + 1)] = False
     return out
 
 def bls(tpy5_inputs, time = np.array([0]), flux = np.array([0])):
