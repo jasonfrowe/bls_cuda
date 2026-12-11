@@ -69,14 +69,24 @@ def max_nb():
     return int((smem - _RED_BYTES - 1024) // 8)
 
 
-def limits(freqs, nbs, npt, Rstar, Mstar):
-    """kmi, kma, kkmi per frequency, with the operations of bls_kernel / _cbls.c limits()."""
+def limits(freqs, nbs, npt, Rstar, Mstar, tdur_min=0.0, tdur_max=0.0):
+    """kmi, kma, kkmi per frequency, with the operations of bls_kernel / _cbls.c limits().
+    tdur_min, tdur_max (days; 0 = off): duration bounds (bls_cpu.duration_limits)."""
     fsec = freqs / DAY2SEC
     q = PIFAC * Rstar * RSUN / (G_CONST * Mstar * MSUN) ** (1.0 / 3.0) * fsec ** (2.0 / 3.0)
     qmi = np.maximum(q / 2.0, ONEHOUR * freqs / 2)
     qma = np.minimum(q * 2.0, 0.25)
     swap = qmi > qma
     qma = np.where(swap, np.minimum(qmi * 2.0, 0.4), qma)
+    if tdur_min > 0:
+        qmi = np.minimum(tdur_min * freqs, 0.25)
+    if tdur_max > 0:
+        qma = np.minimum(tdur_max * freqs, 0.25)
+    bad = qmi > qma                     # only one bound given: keep to it
+    if tdur_max > 0:
+        qmi = np.where(bad, qma, qmi)
+    else:
+        qma = np.where(bad, qmi, qma)
     kmi = np.maximum((qmi * nbs).astype(np.int64), 1)
     kma = (qma * nbs).astype(np.int64) + 1
     kkmi = np.maximum((npt * qmi).astype(np.int64), 5)
@@ -316,13 +326,14 @@ _NB_CLASSES = (1024, 2048, 3072, 4096, 6144, 8192, 12288)
 
 
 def scan(freqs, nbs, time, flux, Rstar=1.0, Mstar=1.0, dips_only=False, global_mem_mb=512,
-         max_shared_nb=None):
+         max_shared_nb=None, tdur_min=0.0, tdur_max=0.0):
     """BLS over all frequencies (Period < baseline) on the GPU.
 
     Frequencies with nb <= max_nb() keep their bins in shared memory; the others (long
     periods with a bin-width cap) use global memory, in launches of at most
     ``global_mem_mb`` MB of bins (max_shared_nb lowers the shared-memory limit, for
-    tests). Returns p (float64), jn1, jn2 (int32), the same quantities as bls_c.scan.
+    tests). tdur_min, tdur_max (days; 0 = off) bound the box durations. Returns p (float64),
+    jn1, jn2 (int32), the same quantities as bls_c.scan.
     """
     if not available():
         raise RuntimeError(f"CUDA BLS unavailable: {load_error()}")
@@ -333,7 +344,7 @@ def scan(freqs, nbs, time, flux, Rstar=1.0, Mstar=1.0, dips_only=False, global_m
     if time.shape != flux.shape:
         raise ValueError("time and flux must have the same shape")
     npt = time.size
-    kmi, kma, kkmi = limits(freqs, nbs, npt, Rstar, Mstar)
+    kmi, kma, kkmi = limits(freqs, nbs, npt, Rstar, Mstar, tdur_min, tdur_max)
     packed, cb, inv_scale = pack_flux(flux)
     smax = np.float32(0.0 if dips_only else np.inf)
 
