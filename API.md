@@ -74,7 +74,8 @@ searches. (`gbls.gbls_inputs_class` is a deprecated alias of the same class.)
 | `max_bin_minutes` | `0.0` | If > 0, long periods get more bins, `max(nbins, P / max_bin_minutes)`, so no bin is wider than this (minutes). `0`: fixed `nbins` |
 | `minbin` | `5` | Minimum number of points in a box |
 | `dips_only` | `False` | Count only boxes whose flux is below the median (transits). `False` is the classic BLS statistic, which ranks brightenings equally; on pure noise about half the top peaks are then brightenings. The single-event search is always dips-only |
-| `normalize` | `"iterative_baseline"` | Periodogram normalisation (see below) |
+| `normalize` | `"smooth_scatter"` | Periodogram normalisation (see below) |
+| `npeaks` | `1` | If > 1, `bls()` also returns the `npeaks` highest separate peaks in `gbls_ans.peaks` (see [`top_peaks`](#top_peakspower-freqs-npeaks-sep-harmonics4)) |
 | `oneoverf_correction` | `True` | Subtract the running baseline of the periodogram before normalising |
 | `oneoverf_extrapolate` | `True` | For periods longer than `oneoverf_threshold`, replace the baseline (and, in some modes, the noise) by its median over periods of 2/3 to 1 time span |
 | `oneoverf_threshold` | `None` | Period (days) above which to extrapolate. `None`: the time span |
@@ -185,6 +186,7 @@ Result of a search.
 | `snr` | depth / σ × √(points in transit), σ = 1.4826 × MAD of the out-of-transit flux |
 | `bpower` | Height of the best peak in the normalised periodogram (for `bls_pulse` single events: the pulse SNR) |
 | `engine` | Kernel used: `"numba"` or `"c:<variant>"` |
+| `peaks` | With `npeaks > 1`: a list of dicts (`period`, `epo`, `tdur`, `depth`, `snr`, `power`) for the highest separate peaks, best first (the first is the best peak above). `None` otherwise |
 | `single` | `True` for a single event: from `bls_pulse` when the pulse search wins, from `bls` when the best period is longer than the time span |
 | `periods`, `power`, `freqs` | Periodogram, if `return_spectrum=True` (else `None`) |
 
@@ -226,22 +228,52 @@ print(f"P = {ans.bper:.6f} d, T0 = {ans.epo:.6f}, SNR = {ans.snr:.2f}, power = {
 
 ### Periodogram normalisation (`normalize`)
 
-All modes work on √(BLS power):
+All modes work on √(BLS power), and return a z-score-like spectrum whose highest peak gives the period.
 
-- `"iterative_baseline"` (**default, recommended**): a running median baseline is computed with strong
-  peaks iteratively masked (3σ, up to 3 iterations); with `oneoverf_correction=True` it is subtracted;
-  the result is divided by one global noise level (1.4826 × MAD of the unmasked points).
+- `"smooth_scatter"` (**default**): a running median baseline (strong peaks iteratively masked,
+  3σ, up to 3 iterations) is subtracted when `oneoverf_correction=True`. The result is divided by a
+  **noise level that changes smoothly with frequency**: a cubic in log₁₀ f fitted to the robust scatter
+  (1.4826 × MAD) of blocks one baseline window wide, with the peaks masked. Blocks are clipped
+  iteratively (high side 2.5σ, low side 4σ), so the sidelobes of a strong signal do not raise the
+  noise level near it. The model is used only within the range of frequencies fitted, and kept between
+  the smallest and largest block scatter. With fewer than 4 × (degree + 1) usable blocks it falls back
+  to one global value. Cost: about 10% more than `"iterative_baseline"` (2.0 s against 1.8 s for
+  966k frequencies).
+- `"iterative_baseline"`: the same baseline, divided by **one global noise level** (1.4826 × MAD of
+  the unmasked points). The default until 2026-12.
 - `"mad"`: running median baseline and running MAD noise.
 - `"percentile_mad"`: running 75th-percentile baseline and MAD noise.
 - `"coverage_mad"`: MAD noise weighted by the expected duty cycle at each frequency (also used for
   an unrecognised mode name).
-- `"none"`: √power, baseline-subtracted if `oneoverf_correction=True`.
+- `"none"`: √power, baseline-subtracted if `oneoverf_correction=True`. With the baseline subtracted,
+  it ranks peaks exactly as `"iterative_baseline"` does (only a constant factor differs).
 
 The running-window width follows the expected transit duty cycle. With `oneoverf_extrapolate=True`,
-the baseline at periods longer than `oneoverf_threshold` (default: the time span) is set to its median
-over periods of 2/3 to 1 time span, so that long periods are not suppressed. In our tests on simulated
-Roman light curves the alternatives to `"iterative_baseline"` put the top peak on the injected period
-far less often.
+the baseline (and the `"smooth_scatter"` noise level) at periods longer than `oneoverf_threshold`
+(default: the time span) is set to its median over periods of 2/3 to 1 time span, so that long periods
+are not suppressed. With the default search range (2/span to 2 c/d) this never applies.
+
+**Why a frequency-dependent noise level.** Even for white noise, the spread of the BLS spectrum changes
+with frequency: the number of trial boxes per frequency and the phase coverage both change with period.
+Red noise adds to this. Divided by one global value, noise peaks in the noisier parts of the spectrum
+rank too high. A *running* local scatter fixes that, but a strong planet's own sidelobes then inflate
+the noise around its period, and its aliases (5P, 7P) win. The smooth, clipped fit avoids both
+problems.
+
+**Tests.** Searches of the DR25 PDC light curves of all 3,258 Kepler planet-candidate hosts (4,335
+DR25 planet candidates; multipass search with snr_red ≥ 6). Planet candidates recovered at equal
+false-alarm rates (unmatched detections per star):
+
+| false alarms per star | `"iterative_baseline"` | `"smooth_scatter"` |
+|---|---|---|
+| 0.30 | 3580 | 3637 |
+| 0.20 | 3204 | 3415 |
+| 0.15 | 2855 | 2998 |
+
+On the Roman Galactic Bulge simulations, the alternatives that existed then (`"mad"`,
+`"percentile_mad"`, `"coverage_mad"`, `"none"`) put the top peak on the injected period far less often
+than `"iterative_baseline"`. `"smooth_scatter"` has not been tested on Roman light curves yet. To
+reproduce earlier Roman results, set `normalize = "iterative_baseline"`.
 
 ### `compute_pulse_search(time, flux, min_duration_hours=1.0, max_duration_hours=12.0, bin_duration_days=None)`
 
@@ -300,11 +332,23 @@ else:
 
 Read a whitespace-separated file with one header line; returns `time, flux` from the first two columns.
 
-### `calc_eph(p, jn1, jn2, npt, time, flux, freqs, ofac, nstep, nb, mintime, Keptime, Mstar, Rstar, normalize_mode="iterative_baseline", oneoverf_correction=False, oneoverf_extrapolate=True, oneoverf_threshold=None)`
+### `calc_eph(p, jn1, jn2, npt, time, flux, freqs, ofac, nstep, nb, mintime, Keptime, Mstar, Rstar, normalize_mode="smooth_scatter", oneoverf_correction=False, oneoverf_extrapolate=True, oneoverf_threshold=None)`
 
 Internal: normalises the raw periodogram `p` and derives `periods, power, bper, epo, bpower, snr, tdur,
-depth` for the best peak. Called by `bls()`; note that the defaults of its keyword arguments differ from
-those of `tpy5_inputs_class`.
+depth` for the best peak (using `peak_ephemeris`). Called by `bls()`; note that the default of
+`oneoverf_correction` here (`False`) differs from that of `tpy5_inputs_class` (`True`).
+
+### `peak_ephemeris(i, periods, jn1, jn2, nb, npt, time, flux, mintime, Keptime)`
+
+Internal: `(period, epoch, duration, depth, snr)` of the box found at frequency index `i` of the
+spectrum. `calc_eph` uses it for the best peak, and `bls()` for each entry of `gbls_ans.peaks`.
+
+### `top_peaks(power, freqs, npeaks, sep, harmonics=4)`
+
+Indices of the `npeaks` highest separate peaks of a normalised spectrum, highest first. Each peak taken
+excludes its neighbours (±`sep` frequency points) and its harmonics and subharmonics: ±k·`sep` points
+around f·k, and ±`sep` around f/k, for k = 2 to `harmonics`, where those fall inside the grid. `bls()`
+calls it when `npeaks > 1`, with `sep` = one frequency resolution element (1 / (time span × grid step)).
 
 ### Constants
 
