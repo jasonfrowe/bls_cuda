@@ -966,7 +966,7 @@ def _extrapolate_noise(noise, freqs, time, width, threshold=None):
     return noise_corrected
 
 
-def calc_eph(p, jn1, jn2, npt, time, flux, freqs, ofac, nstep, nb, mintime, Keptime, Mstar, Rstar, normalize_mode="iterative_baseline", oneoverf_correction=False, oneoverf_extrapolate=True, oneoverf_threshold=None):
+def calc_eph(p, jn1, jn2, npt, time, flux, freqs, ofac, nstep, nb, mintime, Keptime, Mstar, Rstar, normalize_mode="smooth_scatter", oneoverf_correction=False, oneoverf_extrapolate=True, oneoverf_threshold=None):
 
     periods = 1/freqs # periods (days)
 
@@ -1339,7 +1339,7 @@ def bls(tpy5_inputs, time = np.array([0]), flux = np.array([0])):
         jn1 = jn1.T.ravel()[0:nstep]
         jn2 = jn2.T.ravel()[0:nstep]
     
-    normalize_mode = getattr(tpy5_inputs, "normalize", "coverage_mad")
+    normalize_mode = getattr(tpy5_inputs, "normalize", "smooth_scatter")
     oneoverf_correction = getattr(tpy5_inputs, "oneoverf_correction", False)
     oneoverf_extrapolate = getattr(tpy5_inputs, "oneoverf_extrapolate", True)
     oneoverf_threshold = getattr(tpy5_inputs, "oneoverf_threshold", None)
