@@ -816,9 +816,10 @@ def _smooth_scatter(resid, mask, freqs, block, deg=3, clip_hi=2.5, clip_lo=4.0, 
         if np.array_equal(new, use) or new.sum() < 4 * (deg + 1):
             break
         use = new
-    # evaluate within the fitted range only (no polynomial extrapolation at the ends)
+    # evaluate within the fitted range only (no polynomial extrapolation at the ends), and keep
+    # the model within the range of the measured block scatters (no overshoot at the ends)
     x = np.clip(np.log10(freqs), x_b[use].min(), x_b[use].max())
-    return 10 ** np.polyval(c, x)
+    return np.clip(10 ** np.polyval(c, x), s_b[use].min(), s_b[use].max())
 
 
 def _baseline_smooth_scatter(sqrtp, freqs, width, sigma_thresh=3.0, max_iter=3):
