@@ -74,6 +74,8 @@ searches. (`gbls.gbls_inputs_class` is a deprecated alias of the same class.)
 | `max_bin_minutes` | `0.0` | If > 0, long periods get more bins, `max(nbins, P / max_bin_minutes)`, so no bin is wider than this (minutes). `0`: fixed `nbins` |
 | `minbin` | `5` | Minimum number of points in a box |
 | `dips_only` | `False` | Count only boxes whose flux is below the median (transits). `False` is the classic BLS statistic, which ranks brightenings equally; on pure noise about half the top peaks are then brightenings. The single-event search is always dips-only |
+| `tdur_min_hours` | `0.0` | Shortest box duration (hours). Replaces the lower limit from the stellar density (half the expected central-transit duration, at least 30 min). `0`: off |
+| `tdur_max_hours` | `0.0` | Longest box duration (hours). Replaces the upper limit (twice the expected duration). `0`: off. With both set, the search covers a fixed duration range at all periods, as DR25 TPS did (1.5–15 h); see [Duration bounds](#duration-bounds) |
 | `normalize` | `"smooth_scatter"` | Periodogram normalisation (see below) |
 | `npeaks` | `1` | If > 1, `bls()` also returns the `npeaks` highest separate peaks in `gbls_ans.peaks` (see [`top_peaks`](#top_peakspower-freqs-npeaks-sep-harmonics4)) |
 | `oneoverf_correction` | `True` | Subtract the running baseline of the periodogram before normalising |
@@ -226,6 +228,20 @@ ans = gbls.bls(inputs, time, flux)
 print(f"P = {ans.bper:.6f} d, T0 = {ans.epo:.6f}, SNR = {ans.snr:.2f}, power = {ans.bpower:.2f}")
 ```
 
+### Duration bounds
+
+Without bounds, the boxes at frequency f span duty cycles from q/2 to 2q, where q is the duty cycle of
+a central transit for the stellar mass and radius (`Mstar`, `Rstar`), with a 30-min floor and at most a
+quarter of the period. `tdur_min_hours` and `tdur_max_hours` replace the lower and upper limit. Widths
+stay below a quarter of the period, so at short periods a large `tdur_min_hours` gives boxes of P/4.
+With one bound only, where the range would be empty (for example, `tdur_min_hours` above 2q), the single width at
+the bound is used. The Numba (`duration_limits`), C and GPU kernels apply the same rule, and C and Numba stay
+bit-identical.
+
+Use: duration-banded searches, where each band of durations is searched on a light curve detrended
+for that band (a short detrending window for short transits, a long one for long transits), as the
+DR25 pipeline whitened the light curve separately for each trial duration.
+
 ### Periodogram normalisation (`normalize`)
 
 All modes work on √(BLS power), and return a z-score-like spectrum whose highest peak gives the period.
@@ -370,7 +386,7 @@ ctypes interface to the optional C/OpenMP BLS kernel (`pytfit5/_cbls.c`, built b
 | `supported_variants()` | Variants this CPU can run |
 | `cpu_vendor()` | `"AuthenticAMD"`, `"GenuineIntel"`, ... (from `/proc/cpuinfo`; `""` if unknown) |
 | `resolve_variant(isa="auto")` | The concrete variant an `isa` request maps to (raises if unsupported) |
-| `scan(freqs, nbs, time, flux, Rstar=1.0, Mstar=1.0, isa="auto", nthreads=0, dips_only=False)` | Raw BLS over all frequencies; returns `p, jn1, jn2` bit-identical to the Numba kernel. `time` must start at 0 and `flux` be median-subtracted; periods must not exceed the time span |
+| `scan(freqs, nbs, time, flux, Rstar=1.0, Mstar=1.0, isa="auto", nthreads=0, dips_only=False, tdur_min=0.0, tdur_max=0.0)` | Raw BLS over all frequencies; returns `p, jn1, jn2` bit-identical to the Numba kernel. `tdur_min`, `tdur_max`: duration bounds in days (0 = off; a library built before them raises if they are set). `time` must start at 0 and `flux` be median-subtracted; periods must not exceed the time span |
 
 Variants: `scalar`, `avx2_div`, `avx2_nodiv`, `avx512_div`, `avx512_nodiv` (aliases: `avx512` →
 `avx512_nodiv`, `avx2` → `avx2_div`). `"auto"` picks the first supported of `avx512_div`, `avx2_div`,
@@ -389,9 +405,9 @@ the Numba single-event kernel, as with the C kernel.
 | `available()` | `True` if `numba-cuda` imported and a GPU is visible |
 | `load_error()` | Why it is unavailable (`None` if it is available) |
 | `max_nb()` | Largest number of phase bins searched in shared memory (8 bytes per bin; ~12,000 with 100 KB per block) |
-| `scan(freqs, nbs, time, flux, Rstar=1.0, Mstar=1.0, dips_only=False, global_mem_mb=512, max_shared_nb=None)` | Same inputs and outputs as `bls_c.scan`. Frequencies with `nb > max_nb()` keep their bins in global memory, in launches of at most `global_mem_mb` MB |
+| `scan(freqs, nbs, time, flux, Rstar=1.0, Mstar=1.0, dips_only=False, global_mem_mb=512, max_shared_nb=None, tdur_min=0.0, tdur_max=0.0)` | Same inputs and outputs as `bls_c.scan`. Frequencies with `nb > max_nb()` keep their bins in global memory, in launches of at most `global_mem_mb` MB |
 | `pack_flux(flux)` | The fixed-point packing used for binning (see below); returns `packed, cb, 2^-e` |
-| `limits(freqs, nbs, npt, Rstar, Mstar)` | Box-width limits `kmi, kma, kkmi` per frequency, as in the CPU kernels |
+| `limits(freqs, nbs, npt, Rstar, Mstar, tdur_min=0.0, tdur_max=0.0)` | Box-width limits `kmi, kma, kkmi` per frequency, as in the CPU kernels |
 
 How it differs from the CPU kernels. One thread block searches one frequency.
 
