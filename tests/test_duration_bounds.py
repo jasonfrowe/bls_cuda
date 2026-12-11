@@ -68,10 +68,10 @@ def test_boxes_stay_in_bounds(dmin, dmax):
     w = widths(j1, j2, nbs) / nbs / freqs                    # days (bin edges: +- 1 bin)
     ok = p > 0
     binw = 1.0 / nbs[ok] / freqs[ok]
-    if dmin:
-        assert np.all(w[ok] + binw >= dmin * H)
+    if dmin:                                                 # widths are capped at P / 4
+        assert np.all(w[ok] + binw >= np.minimum(dmin * H, 0.25 / freqs[ok]))
     if dmax:
-        assert np.all(w[ok] - binw <= min(dmax * H, 1e9))
+        assert np.all(w[ok] - binw <= dmax * H)
 
 
 @pytest.mark.skipif(not bls_c.available(), reason="C kernel not built")
