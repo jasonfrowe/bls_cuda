@@ -603,7 +603,7 @@ class tpy5_inputs_class:
         self.bls_isa  = "auto"          # C kernel SIMD variant: auto, avx512, avx2, scalar,
                                         #   avx512_nodiv, avx512_div, avx2_div, avx2_nodiv
         self.normalize = "iterative_baseline"  # BLS normalization: none, mad, percentile_mad, coverage_mad, iterative_baseline,
-                                        #   local_scatter (local baseline and local scatter, both peak-masked)
+                                        #   smooth_scatter (running baseline / noise level smooth in log frequency, peak-masked)
         self.npeaks = 1                 # bls: if > 1, also return the top npeaks separate peaks (gbls_ans.peaks)
         self.return_spectrum = False    # If True, return full BLS spectrum (periods, power, freqs)
         self.oneoverf_correction = True # If True, apply baseline subtraction (else leave raw)

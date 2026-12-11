@@ -27,52 +27,50 @@ def test_rolling_nanmedian_matches_naive(n, width, frac_nan):
     np.testing.assert_array_equal(bls_cpu._rolling_nanmedian(x, width), _naive_rolling_nanmedian(x, width))
 
 
-def test_block_rolling_median_follows_slow_trend():
-    rng = np.random.default_rng(1)
-    n = 20000
-    trend = 1 + np.linspace(0, 3, n) ** 2
-    x = trend * np.abs(rng.standard_normal(n))
-    x[rng.random(n) < 0.2] = np.nan
-    got = bls_cpu._block_rolling_median(x, 2001, 50)
-    ref = _naive_rolling_nanmedian(x, 2001)
-    truth = 0.6745 * trend                               # median of |N(0, trend)|
-    assert got.shape == (n,) and np.all(np.isfinite(got))
-    inner = slice(1000, -1000)
-    err, err_ref = np.abs(got / truth - 1)[inner], np.abs(ref / truth - 1)[inner]
-    assert np.median(err) < 0.03 and err.max() < 1.5 * err_ref.max() + 0.01
-
-
 def _spectrum(n=60000, seed=2):
-    """sqrt(power)-like spectrum whose level and spread both rise toward low frequency, plus peaks."""
+    """sqrt(power)-like spectrum whose level and spread both rise smoothly toward low frequency."""
     rng = np.random.default_rng(seed)
-    freqs = np.linspace(1 / 700, 2.0, n)
-    level = 1 + 3 * np.exp(-freqs / 0.05)
-    spread = 0.1 * (1 + 4 * np.exp(-freqs / 0.05))
+    freqs = np.geomspace(1 / 700, 2.0, n)
+    x = np.log10(freqs)
+    level = 1 + 0.5 * (x - x.max()) ** 2
+    spread = 0.1 * (1 + 0.4 * (x - x.max()) ** 2)
     sqrtp = level + spread * rng.standard_normal(n)
     return freqs, level, spread, sqrtp
 
 
-def test_local_scatter_is_a_local_z_score():
+def test_smooth_scatter_is_a_z_score_at_all_frequencies():
     freqs, level, spread, sqrtp = _spectrum()
-    width, swidth = 201, 1005
-    base, scat, mask = bls_cpu._baseline_and_scatter(sqrtp, width, swidth)
+    base, scat, mask = bls_cpu._baseline_smooth_scatter(sqrtp, freqs, 201)
+    assert np.max(np.abs(scat / spread - 1)[300:-300]) < 0.1
     z = (sqrtp - base) / scat
-    lo, hi = slice(300, 1500), slice(30000, 60000)       # wide-spread end, narrow-spread end
-    for part in (lo, hi):
+    for part in (slice(300, 3000), slice(28000, 32000), slice(55000, 59700)):
         s = 1.4826 * np.median(np.abs(z[part] - np.median(z[part])))
         assert abs(s - 1) < 0.1
-    # a global scatter leaves the noisy end with ~3x larger excursions
-    zg = (sqrtp - base) / (1.4826 * np.median(np.abs(sqrtp - base)))
-    assert np.std(zg[lo]) > 2.5 * np.std(zg[hi])
+    zg = (sqrtp - base) / (1.4826 * np.median(np.abs(sqrtp - base)))       # one global value
+    assert np.std(zg[300:3000]) > 2.5 * np.std(zg[55000:59700])
 
 
-def test_local_scatter_keeps_peaks():
+def test_smooth_scatter_ignores_a_sidelobe_forest():
+    """A strong signal's sidelobes raise the spectrum around it; the noise level must not follow."""
     freqs, level, spread, sqrtp = _spectrum()
-    i = 40000
-    sqrtp[i - 5:i + 6] += 10 * spread[i]                  # a 10-sigma peak, 11 points wide
-    base, scat, mask = bls_cpu._baseline_and_scatter(sqrtp, 201, 1005)
-    assert not mask[i]                                     # masked as a peak
-    assert (sqrtp[i] - base[i]) / scat[i] > 8
+    rng = np.random.default_rng(9)
+    i0 = 30000
+    forest = np.zeros_like(sqrtp)
+    for j in rng.integers(i0 - 3000, i0 + 3000, 150):
+        forest[j - 3:j + 4] += rng.uniform(2, 10) * spread[j]
+    forest[i0 - 5:i0 + 6] += 200 * spread[i0]                            # the signal itself
+    base, scat, mask = bls_cpu._baseline_smooth_scatter(sqrtp + forest, freqs, 201)
+    assert np.max(np.abs(scat / spread - 1)[i0 - 3000:i0 + 3000]) < 0.15
+    z = (sqrtp + forest - base) / scat
+    assert np.argmax(z) in range(i0 - 5, i0 + 6) and not mask[i0]
+
+
+def test_smooth_scatter_few_points_falls_back_to_global():
+    rng = np.random.default_rng(4)
+    freqs = np.linspace(0.1, 1, 300)
+    r = rng.standard_normal(300)
+    s = bls_cpu._smooth_scatter(r, np.ones(300, bool), freqs, block=101)
+    assert np.all(s == s[0]) and abs(s[0] - 1) < 0.2
 
 
 def test_top_peaks_separate_and_skip_harmonics():
@@ -90,14 +88,14 @@ def test_top_peaks_separate_and_skip_harmonics():
     assert bls_cpu.top_peaks(p, freqs, 1, sep=5) == [int(np.argmax(p))]
 
 
-def test_bls_npeaks_first_is_best_and_local_scatter_finds_transit():
+def test_bls_npeaks_first_is_best_and_smooth_scatter_finds_transit():
     from pytfit5.transitPy5 import tpy5_inputs_class
     rng = np.random.default_rng(3)
     t = np.arange(0, 200, 0.0204)
     f = 1 + 1e-4 * rng.standard_normal(t.size)
     P, t0, dur = 7.3, 1.1, 0.15
     f[np.abs((t - t0 + 0.5 * P) % P - 0.5 * P) < dur / 2] -= 6e-4
-    for mode in ("iterative_baseline", "local_scatter"):
+    for mode in ("iterative_baseline", "smooth_scatter"):
         inp = tpy5_inputs_class()
         inp.plots, inp.multipro, inp.bls_engine, inp.dips_only = 0, 0, "numba", True
         inp.freq1, inp.freq2 = 1 / 50, 1 / 0.5

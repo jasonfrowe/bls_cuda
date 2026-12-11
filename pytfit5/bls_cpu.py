@@ -36,7 +36,6 @@ Rsun    = 696265.0e0*1000.0e0 # m  radius of Sun
 Msun    = 1.9891e30           # kg  mass of Sun
 pifac   = 1.083852140278e0    # (2pi)^(2/3)/pi
 day2sec = 86400.0             # seconds in a day
-SCATTER_WIDTH_FACTOR = 5         # local_scatter: scatter window, in baseline (median filter) windows
 onehour = 1.0/24.0            # one hour convected to day.
 
 class gbls_ans_class:
@@ -780,56 +779,60 @@ def _iterative_baseline(sqrtp, width, sigma_thresh=3.0, max_iter=3):
     
     return baseline, mask
 
-def _block_rolling_median(x, width, block):
-    """Rolling median of the finite values of ``x`` over about ``width`` points, for a quantity
-    that varies slowly: medians of blocks of ``block`` points, a rolling median of those over
-    ``width // block`` blocks, interpolated back to every point. Much faster than a rolling
-    median over ``width`` points, and as good when ``x`` changes little within a block."""
-    n = x.shape[0]
-    block = int(max(1, min(block, n)))
-    nb = -(-n // block)
-    pad = np.full(nb * block, np.nan)
-    pad[:n] = x
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)          # all-NaN blocks
-        bmed = np.nanmedian(pad.reshape(nb, block), axis=1)
-    k = int(max(1, width // block))
-    k = min(k + (k % 2 == 0), nb if nb % 2 == 1 else nb - 1) if nb > 1 else 1
-    smooth = _rolling_nanmedian(bmed, k) if k > 1 else bmed
-    starts = np.arange(nb) * block
-    centres = starts + (np.minimum(block, n - starts) - 1) / 2.0
-    ok = np.isfinite(smooth)
-    if not ok.any():
-        return np.full(n, np.nan)
-    return np.interp(np.arange(n), centres[ok], smooth[ok])
+def _smooth_scatter(resid, mask, freqs, block, deg=3, clip_hi=2.5, clip_lo=4.0, max_iter=10):
+    """Noise level of the BLS spectrum as a smooth function of frequency.
 
-
-def _baseline_and_scatter(sqrtp, width, swidth, sigma_thresh=3.0, max_iter=3):
-    """Local location and scale of the BLS spectrum, both robust to peaks.
-
-    Iterates: baseline = rolling median of the unmasked sqrt(power) over ``width`` points;
-    scatter = 1.4826 x rolling median of |sqrt(power) - baseline| of the unmasked points over
-    ``swidth`` points (``_block_rolling_median``); mask the points more than ``sigma_thresh``
-    local scatters above the baseline (peaks), until the mask stops changing.
-
-    Returns (baseline, scatter, mask): mask is True for points used (not peaks).
+    1.4826 x the median |resid| of the unmasked points in blocks of ``block`` grid points, fitted
+    by a polynomial of degree ``deg`` in log10(frequency) to log10(block scatter), iteratively
+    dropping blocks more than ``clip_hi`` (above) or ``clip_lo`` (below) robust sigmas from the
+    fit. Red noise and coverage change the noise level smoothly over decades of frequency; a
+    strong signal's sidelobes raise it only locally, in blocks the clipping drops, so they cannot
+    bend the fit (a running scatter follows them and suppresses the signal's own peak).
+    With too few blocks for the fit: a single global value.
     """
-    n = sqrtp.shape[0]
-    mask = np.isfinite(sqrtp)
-    block = max(1, width // 8)
+    n = resid.shape[0]
+    a = np.where(mask, np.abs(resid), np.nan)
+    glob = 1.4826 * np.nanmedian(a) if np.any(mask) else np.nanstd(resid)
+    if not np.isfinite(glob) or glob <= 0:
+        glob = 1.0
+    block = int(max(1, block))
+    nb = n // block
+    if nb < 4 * (deg + 1):
+        return np.full(n, glob)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)          # all-masked blocks
+        s_b = 1.4826 * np.nanmedian(a[:nb * block].reshape(nb, block), axis=1)
+    x_b = np.log10(np.median(freqs[:nb * block].reshape(nb, block), axis=1))
+    ok = np.isfinite(s_b) & (s_b > 0)
+    if ok.sum() < 4 * (deg + 1):
+        return np.full(n, glob)
+    y = np.log10(np.where(ok, s_b, 1.0))
+    use = ok.copy()
     for _ in range(max_iter):
-        m = np.where(mask, sqrtp, np.nan)
-        baseline = _rolling_nanmedian(m, int(width))
+        c = np.polyfit(x_b[use], y[use], deg)
+        r = y - np.polyval(c, x_b)
+        sig = 1.4826 * np.median(np.abs(r[use] - np.median(r[use])))
+        new = ok & (r < clip_hi * sig) & (r > -clip_lo * sig)
+        if np.array_equal(new, use) or new.sum() < 4 * (deg + 1):
+            break
+        use = new
+    # evaluate within the fitted range only (no polynomial extrapolation at the ends)
+    x = np.clip(np.log10(freqs), x_b[use].min(), x_b[use].max())
+    return 10 ** np.polyval(c, x)
+
+
+def _baseline_smooth_scatter(sqrtp, freqs, width, sigma_thresh=3.0, max_iter=3):
+    """Running-median baseline of sqrt(power) and its smooth noise level (``_smooth_scatter``),
+    with the peaks (more than ``sigma_thresh`` noise levels above the baseline) masked from both,
+    iterated until the mask stops changing. Returns (baseline, scatter, mask)."""
+    mask = np.isfinite(sqrtp)
+    for _ in range(max_iter):
+        baseline = _rolling_nanmedian(np.where(mask, sqrtp, np.nan), int(width))
         bad = ~np.isfinite(baseline)
         if bad.any():
             baseline[bad] = np.nanmedian(baseline) if (~bad).any() else np.nanmedian(sqrtp)
         resid = sqrtp - baseline
-        scatter = 1.4826 * _block_rolling_median(np.where(mask, np.abs(resid), np.nan), swidth, block)
-        typical = np.nanmedian(scatter[scatter > 0]) if np.any(scatter > 0) else np.nan
-        if not np.isfinite(typical) or typical <= 0:
-            typical = np.nanstd(resid) if np.nanstd(resid) > 0 else 1.0
-        scatter = np.where(np.isfinite(scatter), scatter, typical)
-        scatter = np.maximum(scatter, 0.1 * typical)
+        scatter = _smooth_scatter(resid, mask, freqs, block=width)
         new_mask = np.isfinite(sqrtp) & (resid < sigma_thresh * scatter)
         if np.array_equal(new_mask, mask):
             break
@@ -1016,14 +1019,13 @@ def calc_eph(p, jn1, jn2, npt, time, flux, freqs, ofac, nstep, nb, mintime, Kept
         # Create uniform noise array (no extrapolation needed - already global constant)
         noise_arr = np.full_like(residual_iter, noise_iter)
         power = residual_iter / (noise_arr + eps)
-    elif normalize_mode == "local_scatter":
-        # Local z-score: (sqrt(p) - local baseline) / local scatter. Toward long periods (red
-        # noise, few transits) the spectrum rises AND spreads; a single global scatter (as in
-        # iterative_baseline) leaves noise peaks there, and at short periods, ranked too high.
-        # Both baseline and scatter mask the peaks (_baseline_and_scatter); the scatter window is
-        # SCATTER_WIDTH_FACTOR baseline windows wide so it holds many independent peak widths.
-        swidth = min(SCATTER_WIDTH_FACTOR * width, len(sqrtp))
-        baseline, scatter, _ = _baseline_and_scatter(sqrtp, width, swidth, sigma_thresh=3.0, max_iter=3)
+    elif normalize_mode == "smooth_scatter":
+        # z-score against a frequency-dependent noise level: (sqrt(p) - running baseline) / smooth
+        # noise. The noise of the spectrum changes with frequency (red noise, coverage, the number
+        # of trial boxes), so one global value (iterative_baseline) ranks noise peaks in the noisy
+        # parts too high; a running scatter is pulled up by a strong signal's own sidelobes. The
+        # smooth robust fit (_smooth_scatter) avoids both. Peaks are masked from baseline and noise.
+        baseline, scatter, _ = _baseline_smooth_scatter(sqrtp, freqs, width, sigma_thresh=3.0, max_iter=3)
         if not oneoverf_correction:      # keep the raw level, scale only
             baseline = np.full_like(baseline, np.median(baseline))
         if oneoverf_extrapolate:
