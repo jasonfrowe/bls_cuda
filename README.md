@@ -127,13 +127,15 @@ below 1/span).
 | `ofac` | 8 | Frequency oversampling |
 | `nbins`, `max_bin_minutes` | 2000, 0 | Phase bins; with `max_bin_minutes > 0` long periods get more bins so no bin is wider than this |
 | `dips_only` | `False` | Count only boxes below the median. `False` is the classic BLS statistic, which also finds brightenings (about half of the top peaks on pure noise) |
-| `normalize` | `"iterative_baseline"` | Periodogram normalisation (see API.md) |
+| `normalize` | `"smooth_scatter"` | Periodogram normalisation: noise level smooth in log frequency (see API.md). `"iterative_baseline"` (one global noise level) was the default until 2026-12 |
+| `npeaks` | 1 | If > 1, `ans.peaks` lists the highest separate peaks (harmonics excluded), best first |
 | `bls_engine`, `bls_isa` | `"auto"` | Kernel and SIMD variant |
 | `multipro` | 1 | 1 = use all CPUs available to the process (respects Slurm/taskset), 0 = one thread |
 
 For Roman Galactic Bulge Time Domain Survey light curves (12.1-min cadence, 70.5-day seasons) we use
 `ofac = 4`, `nbins = 1500`, `max_bin_minutes = 5` and `dips_only = True`. In injection tests at a fixed
-false-alarm rate, doubling `ofac` doubled the run time for at most 1.4 points of completeness.
+false-alarm rate, doubling `ofac` doubled the run time for at most 1.4 points of completeness. Those
+tests used `normalize = "iterative_baseline"`; `"smooth_scatter"` has not been tested on Roman yet.
 
 ### Detection statistics
 
@@ -147,7 +149,9 @@ The SNR at a given false-alarm rate rises with residual stellar variability and 
 light curve; the normalised power changes much less. In simulated Roman light curves, `bpower ≥ 8.8`
 (one season) or `≥ 9.3` (two seasons), together with `snr ≥ 6`, gave a false-alarm rate of 0.5-1% per
 light curve for white noise and for detrended stellar variability alike. These thresholds depend on the
-grid and the data, so calibrate them on noise-only light curves of your own survey.
+grid and the data, so calibrate them on noise-only light curves of your own survey. They were set with
+`normalize = "iterative_baseline"`; the `"smooth_scatter"` power has a different scale, so recalibrate
+`bpower` thresholds after changing the normalisation.
 
 ## Detrending
 
@@ -236,6 +240,11 @@ Jason Rowe - jason@jasonrowe.org
 
 ## Change log
 
+- 2026/12/11: New periodogram normalisation `"smooth_scatter"`, now the default: the noise level is a
+  robust cubic in log frequency, so peaks rank the same against noise across the spectrum. In searches
+  of the DR25 Kepler planet-candidate hosts it recovers 2–7% more planet candidates at equal false-alarm
+  rates (API.md). Set `normalize = "iterative_baseline"` for the previous behaviour. `npeaks > 1`
+  returns the highest separate peaks in `ans.peaks` (`top_peaks`, `peak_ephemeris`).
 - 2026/11/25: CUDA BLS kernel `pytfit5.bls_gpu` (`bls_engine="cuda"`, optional `[cuda]` extra): same
   bins and boxes as the CPU kernels, deterministic; replaces the scripts in `cudaFiles/`. The rolling
   median of the iterative-baseline normalisation no longer allocates per step (~25% faster, same results).
