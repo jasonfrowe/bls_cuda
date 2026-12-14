@@ -128,6 +128,7 @@ below 1/span).
 | `nbins`, `max_bin_minutes` | 2000, 0 | Phase bins; with `max_bin_minutes > 0` long periods get more bins so no bin is wider than this |
 | `dips_only` | `False` | Count only boxes below the median. `False` is the classic BLS statistic, which also finds brightenings (about half of the top peaks on pure noise) |
 | `normalize` | `"smooth_scatter"` | Periodogram normalisation: noise level smooth in log frequency (see API.md). `"iterative_baseline"` (one global noise level) was the default until 2026-12 |
+| `tdur_min_hours`, `tdur_max_hours` | 0, 0 | Box-duration bounds (hours; 0 = the limits from the stellar density). Both set: a fixed range at all periods, for duration-banded searches |
 | `npeaks` | 1 | If > 1, `ans.peaks` lists the highest separate peaks (harmonics excluded), best first |
 | `bls_engine`, `bls_isa` | `"auto"` | Kernel and SIMD variant |
 | `multipro` | 1 | 1 = use all CPUs available to the process (respects Slurm/taskset), 0 = one thread |
@@ -240,6 +241,9 @@ Jason Rowe - jason@jasonrowe.org
 
 ## Change log
 
+- 2026/12/11: Box-duration bounds `tdur_min_hours` / `tdur_max_hours` in all BLS kernels (Numba, C,
+  CUDA), for duration-banded searches. The default (0, 0) gives the same results as before. Rebuild the C kernel
+  (`pip install -e .`) to use them with `bls_engine="c"`.
 - 2026/12/11: New periodogram normalisation `"smooth_scatter"`, now the default: the noise level is a
   robust cubic in log frequency, so peaks rank the same against noise across the spectrum. In searches
   of the DR25 Kepler planet-candidate hosts it recovers 2–7% more planet candidates at equal false-alarm

@@ -46,8 +46,9 @@
 #define ONEHOUR (1.0 / 24.0)
 #define PAD 64 /* extra doubles past 2*nb so tail blocks may over-read */
 
-/* Same transit-duration limits as bls_cpu.bls_kernel */
-static void limits(double freq, int nb, int npt, double Rstar, double Mstar,
+/* Same transit-duration limits as bls_cpu.bls_kernel. dmin, dmax (days; 0 = off) replace the
+ * lower / upper limit from the stellar density (bls_cpu.duration_limits). */
+static void limits(double freq, int nb, int npt, double Rstar, double Mstar, double dmin, double dmax,
                    int *kmi_, int *kma_, int *kkmi_)
 {
     double fsec = freq / DAY2SEC;
@@ -59,6 +60,11 @@ static void limits(double freq, int nb, int npt, double Rstar, double Mstar,
     if (qmi > qma) {
         qma = qmi * 2.0;
         if (qma > 0.4) qma = 0.4;
+    }
+    if (dmin > 0.0) { qmi = dmin * freq; if (qmi > 0.25) qmi = 0.25; }
+    if (dmax > 0.0) { qma = dmax * freq; if (qma > 0.25) qma = 0.25; }
+    if (qmi > qma) {                    /* only one bound given: keep to it */
+        if (dmax > 0.0) qmi = qma; else qma = qmi;
     }
     int kmi = (int)(qmi * nb);
     if (kmi < 1) kmi = 1;
@@ -327,9 +333,10 @@ int cbls_has_openmp(void)
  * A box counts only if its flux sum s < smax: smax = 0 keeps dips only (flux is
  * median-centred, so a transit has s < 0); smax = +INFINITY keeps both signs,
  * i.e. the classic s^2 statistic (bit-identical to cbls_scan). */
-int cbls_scan_ex(const double *freqs, const int64_t *nbs, int nfreq, const double *time,
-                 const double *flux, int npt, double Rstar, double Mstar, int variant,
-                 int nthreads, double smax, double *p, int32_t *jn1, int32_t *jn2)
+int cbls_scan_dur(const double *freqs, const int64_t *nbs, int nfreq, const double *time,
+                  const double *flux, int npt, double Rstar, double Mstar, int variant,
+                  int nthreads, double smax, double dmin, double dmax,
+                  double *p, int32_t *jn1, int32_t *jn2)
 {
     if (variant < 0 || variant > 4 || !((cbls_supported_variants() >> variant) & 1))
         return -1;
@@ -366,7 +373,7 @@ int cbls_scan_ex(const double *freqs, const int64_t *nbs, int nfreq, const doubl
             int nb = (int)nbs[i];
             bfn(freqs[i], time, flux, npt, nb, ibi, y, jbin, pairs);
             int kmi, kma, kkmi, a, b;
-            limits(freqs[i], nb, npt, Rstar, Mstar, &kmi, &kma, &kkmi);
+            limits(freqs[i], nb, npt, Rstar, Mstar, dmin, dmax, &kmi, &kma, &kkmi);
             fn(ibi, y, nb, npt, kmi, kma, kkmi, smax, &p[i], &a, &b);
             jn1[i] = a;
             jn2[i] = b;
@@ -374,6 +381,15 @@ int cbls_scan_ex(const double *freqs, const int64_t *nbs, int nfreq, const doubl
         free(ibi); free(y); free(pairs); free(jbin);
     }
     return err ? -2 : 0;
+}
+
+/* Without duration bounds, kept for ABI compatibility. */
+int cbls_scan_ex(const double *freqs, const int64_t *nbs, int nfreq, const double *time,
+                 const double *flux, int npt, double Rstar, double Mstar, int variant,
+                 int nthreads, double smax, double *p, int32_t *jn1, int32_t *jn2)
+{
+    return cbls_scan_dur(freqs, nbs, nfreq, time, flux, npt, Rstar, Mstar, variant,
+                         nthreads, smax, 0.0, 0.0, p, jn1, jn2);
 }
 
 /* Original entry point (both signs), kept for ABI compatibility. */

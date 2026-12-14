@@ -1203,6 +1203,9 @@ def bls(tpy5_inputs, time = np.array([0]), flux = np.array([0])):
     # s^2 BLS, which ranks brightenings equally (about half of noise-only top peaks).
     dips_only = bool(getattr(tpy5_inputs, "dips_only", False))
     smax = 0.0 if dips_only else np.inf
+    # box-duration bounds (hours in, days for the kernels; 0 = off): duration_limits
+    tdur_min = float(getattr(tpy5_inputs, "tdur_min_hours", 0.0) or 0.0) / 24.0
+    tdur_max = float(getattr(tpy5_inputs, "tdur_max_hours", 0.0) or 0.0) / 24.0
     
     if (time.shape[0] < 2) or (flux.shape[0] < 2):
         time, flux = readfile(filename)
@@ -1284,13 +1287,16 @@ def bls(tpy5_inputs, time = np.array([0]), flux = np.array([0])):
         if engine == "cuda":
             from pytfit5 import bls_gpu
             p[multi], jn1[multi], jn2[multi] = bls_gpu.scan(freqs[multi], nbs[multi], time, flux,
-                                                            Rstar, Mstar, dips_only=dips_only)
+                                                            Rstar, Mstar, dips_only=dips_only,
+                                                            tdur_min=tdur_min, tdur_max=tdur_max)
         else:
             p[multi], jn1[multi], jn2[multi] = bls_c.scan(freqs[multi], nbs[multi], time, flux,
                                                           Rstar, Mstar, isa=isa, nthreads=nthreads,
-                                                          dips_only=dips_only)
+                                                          dips_only=dips_only, tdur_min=tdur_min,
+                                                          tdur_max=tdur_max)
         for i in np.flatnonzero(~multi):
-            p[i], jn1[i], jn2[i] = bls_kernel_single(freqs[i], time, flux, nbs[i], Rstar, Mstar, smax)
+            p[i], jn1[i], jn2[i] = bls_kernel_single(freqs[i], time, flux, nbs[i], Rstar, Mstar, smax,
+                                                     tdur_min, tdur_max)
 
     elif multipro == 0:
         #Store our answers -- this is for single threads (make this an option!)
@@ -1305,9 +1311,11 @@ def bls(tpy5_inputs, time = np.array([0]), flux = np.array([0])):
 
         for i in tqdm(range(nstep)):
             if (1.0 / freqs[i]) > duration:
-                 p[i], jn1[i], jn2[i] = bls_kernel_single(freqs[i], time, flux, nbs[i], Rstar, Mstar, smax)
+                 p[i], jn1[i], jn2[i] = bls_kernel_single(freqs[i], time, flux, nbs[i], Rstar, Mstar, smax,
+                                                          tdur_min, tdur_max)
             else:
-                 p[i], jn1[i], jn2[i] = bls_kernel(freqs[i], time, flux, nbs[i], Rstar, Mstar, smax)
+                 p[i], jn1[i], jn2[i] = bls_kernel(freqs[i], time, flux, nbs[i], Rstar, Mstar, smax,
+                                                   tdur_min, tdur_max)
 
     else: 
         # Store our answers
@@ -1325,7 +1333,8 @@ def bls(tpy5_inputs, time = np.array([0]), flux = np.array([0])):
     
         with concurrent.futures.ProcessPoolExecutor(max_workers=max_processes) as executor:
             futures = {executor.submit(compute_bls_kernel, iarg[i], freqs, time, flux, \
-                                       nbs, Rstar, Mstar, ndiv, smax): i for i in range(iarg.shape[0])}
+                                       nbs, Rstar, Mstar, ndiv, smax, tdur_min, tdur_max): i
+                       for i in range(iarg.shape[0])}
             
             for future in concurrent.futures.as_completed(futures):
                 i = futures[future]
@@ -1510,7 +1519,26 @@ def compute_pulse_search(time, flux, min_duration_hours=1.0, max_duration_hours=
 
 
 @jit(nopython=True, cache=True)
-def bls_kernel_single(freq, time, flux, nb, Rstar, Mstar, smax=np.inf):
+def duration_limits(qmi, qma, freq, tdur_min, tdur_max):
+    """Box-duration limits (fractions of the period) after the bounds tdur_min, tdur_max (days;
+    0 = off). A bound replaces that side of the range from the stellar density (and its 30-min
+    floor); widths stay below 0.25 of the period. With one bound only, where the range would be
+    empty, the single width at the bound is used. The C (_cbls.c limits) and GPU
+    (bls_gpu.limits) kernels apply the same rule."""
+    if tdur_min > 0.0:
+        qmi = min(tdur_min * freq, 0.25)
+    if tdur_max > 0.0:
+        qma = min(tdur_max * freq, 0.25)
+    if qmi > qma:
+        if tdur_max > 0.0:
+            qmi = qma
+        else:
+            qma = qmi
+    return qmi, qma
+
+
+@jit(nopython=True, cache=True)
+def bls_kernel_single(freq, time, flux, nb, Rstar, Mstar, smax=np.inf, tdur_min=0.0, tdur_max=0.0):
     """
     BLS kernel optimized for single event searches (Period > Duration).
     """
@@ -1562,6 +1590,7 @@ def bls_kernel_single(freq, time, flux, nb, Rstar, Mstar, smax=np.inf):
         qma = qmi * 2.0
         if qma > 0.4:
             qma = 0.4
+    qmi, qma = duration_limits(qmi, qma, freq, tdur_min, tdur_max)
             
     # Scale q limits (fraction of Period) to bin counts over the Duration
     # bins = q * (Period/Duration) * nb
@@ -1607,7 +1636,8 @@ def bls_kernel_single(freq, time, flux, nb, Rstar, Mstar, smax=np.inf):
                         
     return p, jn1, jn2
 
-def compute_bls_kernel(iarg, freqs, time, flux, nbs, Rstar, Mstar, ndiv, smax=np.inf):
+def compute_bls_kernel(iarg, freqs, time, flux, nbs, Rstar, Mstar, ndiv, smax=np.inf, tdur_min=0.0,
+                       tdur_max=0.0):
     
     p = np.zeros((ndiv))
     jn1 = np.zeros((ndiv), dtype = np.int32)
@@ -1620,15 +1650,16 @@ def compute_bls_kernel(iarg, freqs, time, flux, nbs, Rstar, Mstar, ndiv, smax=np
     for i in iarg:
         # Check if Period > Duration
         if (1.0 / freqs[i]) > duration:
-            p[j], jn1[j], jn2[j] = bls_kernel_single(freqs[i], time, flux, nbs[i], Rstar, Mstar, smax)
+            p[j], jn1[j], jn2[j] = bls_kernel_single(freqs[i], time, flux, nbs[i], Rstar, Mstar, smax,
+                                                     tdur_min, tdur_max)
         else:
-            p[j], jn1[j], jn2[j] = bls_kernel(freqs[i], time, flux, nbs[i], Rstar, Mstar, smax)
+            p[j], jn1[j], jn2[j] = bls_kernel(freqs[i], time, flux, nbs[i], Rstar, Mstar, smax, tdur_min, tdur_max)
         j += 1
         
     return p, jn1, jn2
 
 @jit(nopython=True, cache=True, error_model='numpy')
-def bls_kernel(freq, time, flux, nb, Rstar, Mstar, smax=np.inf):
+def bls_kernel(freq, time, flux, nb, Rstar, Mstar, smax=np.inf, tdur_min=0.0, tdur_max=0.0):
     """
     BLS kernel for one trial frequency (Period < Duration).
 
@@ -1684,6 +1715,7 @@ def bls_kernel(freq, time, flux, nb, Rstar, Mstar, smax=np.inf):
         qma = qmi * 2.0
         if qma > 0.4:
             qma = 0.4
+    qmi, qma = duration_limits(qmi, qma, freq, tdur_min, tdur_max)
 
     kmi = int(qmi * nb)
     if kmi < 1:
