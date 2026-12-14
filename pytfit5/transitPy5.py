@@ -600,6 +600,10 @@ class tpy5_inputs_class:
         self.multipro = 1               # 0 = single thread, 1 = multiprocessing
         self.bls_engine = "auto"        # BLS kernel: "auto" (compiled C if built, else Numba), "c", "numba"
         self.dips_only = False          # BLS: True = only transit-like boxes (flux below median); False = classic s^2 (dips and brightenings)
+        self.tdur_min_hours = 0.0       # BLS: shortest box duration [h]; replaces the lower limit from the stellar
+                                        #   density (q/2, 30-min floor). 0 = off
+        self.tdur_max_hours = 0.0       # BLS: longest box duration [h]; replaces the upper limit (2q). 0 = off.
+                                        #   Both set: a fixed duration range at all periods (as DR25 TPS)
         self.bls_isa  = "auto"          # C kernel SIMD variant: auto, avx512, avx2, scalar,
                                         #   avx512_nodiv, avx512_div, avx2_div, avx2_nodiv
         self.normalize = "smooth_scatter"  # BLS normalization: smooth_scatter (default: running baseline / noise
